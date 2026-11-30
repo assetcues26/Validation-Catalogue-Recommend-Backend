@@ -1,17 +1,14 @@
 """Overlapped Stage A/B/C/D orchestration.
 
 After blind/route:
-  - zxing ∥ unified Phase 1
-  - Phase 1 ready → start name match immediately (tag may still wait on zxing)
-  - Phase 1 ready → start cost LLM when env + Cost rules say so (overlaps name/tag/catalogue)
-  - ZXing clear user-tag match → early tag Y; Phase 1 only fills secondary fields later
-  - ZXing miss/empty → full tag after Phase 1 (zxing timeout → Phase 1 tag only)
-  - Final name verdict → start Pinecone (tag may still be running)
-  - Tag/zxing may run in parallel with name/Pinecone/cost
+  - zxing parallel with unified Phase 1
+  - Phase 1 ready -> name match first when AssetName/Description present
+  - Name-fail gate: if name requested and NameDescriptionMatch != Y, skip tag/cost/Pinecone AI (N/A)
+  - If name passes (or was not requested): early/full tag, cost LLM, Pinecone as before
   - After catalogue + cost LLM: category policy + ManualReview (orchestrator thread)
   - HTTP response waits until all started work finishes (or zxing give-up timeout)
 
-ZXing give-up uses ``gemini_call_timeout_sec()`` (same as Experiment VCR).
+ZXing give-up uses gemini_call_timeout_sec() (same as Experiment VCR).
 """
 
 from __future__ import annotations
@@ -108,6 +105,68 @@ class _TimingsProxy:
                 self._data.update(other)
             if kwargs:
                 self._data.update(kwargs)
+
+
+_SKIPPED_NA = "N/A"
+
+
+def _name_match_passed(response: dict[str, Any]) -> bool:
+    return str(response.get("namedescriptionmatch") or "").strip().upper() == "Y"
+
+
+def _apply_name_fail_skip(
+    response: dict[str, Any],
+    *,
+    run_tag: bool,
+    run_cost: bool,
+    logger: StepLogger,
+) -> None:
+    """Mark downstream validations N/A without calling tag / cost / Pinecone AI."""
+    skipped: list[str] = []
+    if run_tag:
+        response["detectedtagnumbermatch"] = _SKIPPED_NA
+        response["detectedtagnumbermatchpercent"] = None
+        skipped.append("tag")
+    if run_cost:
+        response["cost_check"] = _SKIPPED_NA
+        response["cost_lower_bound"] = None
+        response["cost_upper_bound"] = None
+        response["cost_acceptance_lower"] = None
+        response["cost_acceptance_upper"] = None
+        response["cost_range"] = None
+        response["predicted_cost"] = None
+        response["manual_review"] = False
+        response["manual_review_reasons"] = []
+        skipped.append("cost")
+    # Always skip catalogue AI when name was requested and failed.
+    response["pinecone_mode"] = "skipped_name_fail"
+    response["recommendedcategory"] = None
+    response["recommendedsubcategory"] = None
+    response["recommendedmakemodel"] = None
+    response["recommendedmodel"] = None
+    response["recommendation_confidence"] = None
+    response["selection_reasoning"] = None
+    response["assetclassname"] = None
+    response["categoryname"] = None
+    response["subcategoryid"] = None
+    response["subcategoryname"] = None
+    response["makemodelid"] = None
+    response["makemodel"] = None
+    skipped.append("pinecone")
+
+    ran = dict(response.get("matching_ran") or {})
+    if run_tag:
+        ran["tag"] = False
+    if run_cost:
+        ran["cost"] = False
+    response["matching_ran"] = ran
+
+    logger.step(
+        "name_fail_gate",
+        namedescriptionmatch=response.get("namedescriptionmatch"),
+        skipped=skipped,
+        verdict_fields=_SKIPPED_NA,
+    )
 
 
 def run_overlapped_stages(
@@ -326,12 +385,67 @@ def run_overlapped_stages(
             fill_tag_secondary_from_phase1(response, phase1, logger=clog)
             secondary_filled = True
 
+    def _name_gate_blocks_downstream() -> bool:
+        """When name was requested, downstream waits until name finishes and must be Y."""
+        return bool(run_name) and (not name_done or not _name_match_passed(response))
+
     def _maybe_start_tag_after_both() -> None:
         nonlocal tag_future
         if not run_tag or tag_started or early_tag or tag_done:
             return
+        if _name_gate_blocks_downstream():
+            return
         if phase1_done and (zxing_done or zxing_timed_out):
             tag_future = _start_full_tag()
+
+    def _try_early_or_full_tag() -> None:
+        """Apply clear-decode early tag or start full tag once name gate allows."""
+        nonlocal early_tag, tag_done, tag_started, tag_future
+        if not run_tag or tag_started or early_tag or tag_done:
+            return
+        if _name_gate_blocks_downstream():
+            return
+        if not (zxing_done or zxing_timed_out):
+            return
+        matched = find_clear_decode_tag_match(decoded, user_tag, request_id) if decoded else None
+        if matched:
+            _log_matching_start()
+            apply_early_decode_tag_match(
+                response=response,
+                decoded=decoded,
+                user_tag_number=user_tag,
+                matched_value=matched,
+                request_id=request_id,
+                logger=clog,
+                timings=tview,
+            )
+            early_tag = True
+            tag_done = True
+            tag_started = True
+            _maybe_fill_secondary()
+        elif phase1_done:
+            tag_future = _start_full_tag()
+
+    def _start_downstream_after_name_pass() -> None:
+        """Name matched Y — unlock tag / cost / Pinecone (same work as pre-gate overlap)."""
+        nonlocal catalogue_future, cost_future
+        _try_early_or_full_tag()
+        if run_cost and cost_future is None and not cost_started and phase1_done:
+            cost_future = _start_cost()
+        if not catalogue_started and phase1_done and not phase1_error:
+            catalogue_future = _start_catalogue()
+
+    def _skip_downstream_after_name_fail() -> None:
+        nonlocal tag_done, tag_started, cost_done, cost_started, catalogue_done, catalogue_started
+        _apply_name_fail_skip(
+            response, run_tag=run_tag, run_cost=run_cost, logger=clog
+        )
+        tag_done = True
+        tag_started = True
+        cost_done = True
+        # cost_started stays False so finalize_cost_after_catalogue skips LLM policy.
+        catalogue_done = True
+        catalogue_started = True
 
     def _on_phase1(p1: dict[str, Any], p1_ms: float) -> None:
         nonlocal phase1, phase1_done, phase1_error, name_future, catalogue_future, cost_future
@@ -351,13 +465,14 @@ def run_overlapped_stages(
             return
         _maybe_fill_secondary()
         if run_name and name_future is None:
+            # Name runs first; tag/cost/catalogue wait for the name-fail gate.
             name_future = _start_name()
+            return
+        # No name match requested → existing overlap (tag / cost / catalogue).
         _maybe_start_tag_after_both()
-        # Cost overlaps name / tag / catalogue (image-only; needs Phase 1 vision context).
         if run_cost and cost_future is None and not cost_started:
             cost_future = _start_cost()
-        # No name match → catalogue can start after Phase 1 (tag may still run).
-        if not run_name and not catalogue_started:
+        if not catalogue_started:
             catalogue_future = _start_catalogue()
 
     def _on_zxing(codes: list[dict[str, Any]], z_ms: float, *, timed_out: bool = False) -> None:
@@ -374,26 +489,10 @@ def run_overlapped_stages(
             wall_ms=wall_ms,
             timed_out=timed_out,
         )
-        if run_tag and not tag_started and not early_tag:
-            matched = find_clear_decode_tag_match(decoded, user_tag, request_id)
-            if matched:
-                _log_matching_start()
-                apply_early_decode_tag_match(
-                    response=response,
-                    decoded=decoded,
-                    user_tag_number=user_tag,
-                    matched_value=matched,
-                    request_id=request_id,
-                    logger=clog,
-                    timings=tview,
-                )
-                early_tag = True
-                tag_done = True
-                tag_started = True
-                _maybe_fill_secondary()
-            elif phase1_done:
-                tag_future = _start_full_tag()
-        elif not run_tag and phase1_done:
+        if run_tag:
+            # When name was requested, wait until name Y before early/full tag.
+            _try_early_or_full_tag()
+        elif phase1_done:
             from additional_asset.services.tag_merge import merge_tag_fields
 
             response.update(merge_tag_fields(phase1, decoded))
@@ -432,18 +531,24 @@ def run_overlapped_stages(
                 break
 
             if not wait_set:
-                # Kick any deferred starts then re-check.
-                _maybe_start_tag_after_both()
-                if name_done and not catalogue_started and phase1_done and not phase1_error:
-                    catalogue_future = _start_catalogue()
-                if (
-                    run_cost
-                    and not cost_started
-                    and phase1_done
-                    and not phase1_error
-                    and cost_future is None
-                ):
-                    cost_future = _start_cost()
+                # Kick any deferred starts then re-check (respect name-fail gate).
+                if not _name_gate_blocks_downstream():
+                    _maybe_start_tag_after_both()
+                    if (
+                        name_done
+                        and not catalogue_started
+                        and phase1_done
+                        and not phase1_error
+                    ):
+                        catalogue_future = _start_catalogue()
+                    if (
+                        run_cost
+                        and not cost_started
+                        and phase1_done
+                        and not phase1_error
+                        and cost_future is None
+                    ):
+                        cost_future = _start_cost()
                 if (
                     phase1_done
                     and not phase1_error
@@ -478,7 +583,7 @@ def run_overlapped_stages(
                 continue
 
             timeout: float | None = None
-            # After Phase 1, do not block tag forever on hung ZXing.
+            # After Phase 1 (+ name gate when name requested), do not block tag forever on hung ZXing.
             if (
                 phase1_done
                 and not zxing_done
@@ -486,6 +591,7 @@ def run_overlapped_stages(
                 and run_tag
                 and not tag_started
                 and not early_tag
+                and not _name_gate_blocks_downstream()
             ):
                 timeout = max(0.0, zxing_deadline - time.perf_counter())
             elif (
@@ -535,13 +641,21 @@ def run_overlapped_stages(
                 elif fut is name_future and not name_done:
                     fut.result()
                     name_done = True
+                    name_ok = _name_match_passed(response)
                     clog.step(
                         "stage_b_name_done",
                         namedescriptionmatch=response.get("namedescriptionmatch"),
-                        namedescriptionmatchpercent=response.get("namedescriptionmatchpercent"),
+                        namedescriptionmatchpercent=response.get(
+                            "namedescriptionmatchpercent"
+                        ),
+                        name_gate_pass=name_ok,
                     )
-                    if not catalogue_started and not phase1_error:
-                        catalogue_future = _start_catalogue()
+                    if phase1_error:
+                        continue
+                    if name_ok:
+                        _start_downstream_after_name_pass()
+                    else:
+                        _skip_downstream_after_name_fail()
                 elif fut is tag_future and not tag_done:
                     fut.result()
                     tag_done = True
@@ -639,6 +753,10 @@ def run_overlapped_stages(
                 detectedtagnumbermatch=response.get("detectedtagnumbermatch"),
                 detectedtagnumbermatchpercent=response.get("detectedtagnumbermatchpercent"),
                 early_tag=early_tag or None,
+                name_fail_gate=(
+                    run_name and not _name_match_passed(response)
+                )
+                or None,
                 mode="overlapped",
             )
 

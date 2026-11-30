@@ -21,11 +21,14 @@ POST /api/validation_catalogue
        ├─ zxing ──────────┐  (parallel)
        └─ unified Phase 1 ┘
             │
-            ├─ Phase 1 ready → name match starts immediately
-            ├─ Phase 1 ready → cost LLM (when INCLUDE_COST_VALUATION + Cost rules)
-            ├─ ZXing clear user-tag hit → early tag Y (skip full tag stack)
-            ├─ ZXing miss/empty/timeout → full tag after Phase 1 + zxing settle
-            └─ final name verdict → Pinecone starts (tag/cost may still be running)
+            └─ Phase 1 ready → name match FIRST (when AssetName/Description present)
+                   │
+                   ├─ NameDescriptionMatch != Y  → skip tag / cost / Pinecone AI
+                   │                              return those verdicts as N/A
+                   └─ NameDescriptionMatch == Y (or name not requested)
+                         ├─ early/full tag match
+                         ├─ cost LLM (when INCLUDE_COST_* rules)
+                         └─ Pinecone catalogue
 
   After catalogue + cost LLM: category policy + ManualReview (soft; never hard-fails)
   HTTP response waits until name + tag + catalogue + cost finish
@@ -35,14 +38,14 @@ POST /api/validation_catalogue
 | Stage | When | Source |
 |--------|------|--------|
 | A Generation | Always | AA preprocess + blind view, then **zxing ∥ unified Phase 1**, tag/condition merge |
-| B Name match | AssetName and/or Description present | Starts as soon as Phase 1 is ready |
-| B Tag match | TagNumber present | Early Y on clear ZXing decode; else full tag after Phase 1 + zxing |
-| C Pinecone | `INCLUDE_PINECONE_LOOKUP=true` | Starts after **final name** verdict (not gated on tag) |
-| D Cost | `INCLUDE_COST_VALUATION=true` and (Cost present + check, or recommend-when-no-cost) | validation `run_cost_check` + bands; FAIL → **ManualReview** only |
+| B Name match | AssetName and/or Description present | Starts as soon as Phase 1 is ready (**gate** for other validations) |
+| B Tag match | TagNumber present **and** name passed (or name not requested) | Early Y on clear ZXing decode; else full tag; **N/A** if name failed |
+| C Pinecone | `INCLUDE_PINECONE_LOOKUP=true` **and** name passed (or name not requested) | Skipped as `pinecone_mode=skipped_name_fail` when name failed |
+| D Cost | Cost env rules **and** name passed (or name not requested) | validation cost reuse; **N/A** if name failed; FAIL → **ManualReview** only |
 
-If **neither** name nor description nor tag is provided → Stage B is skipped; Pinecone can start after Phase 1.
+If **neither** name nor description nor tag is provided → Stage B is skipped; Pinecone/cost can start after Phase 1.
 
-Settlement rules, prompts, and catalogue join are unchanged — only scheduling overlaps. Cost reuses validation-ai-backend logic; it does **not** fail the whole response.
+**Name-fail gate:** when name/description is sent and `NameDescriptionMatch` is not `Y`, tag match, cost check, and Pinecone selection are **not** sent to AI; match/check fields are returned as `N/A`. Settlement rules for stages that do run are unchanged.
 
 ### Pinecone when `NameDescriptionMatch == Y`
 
