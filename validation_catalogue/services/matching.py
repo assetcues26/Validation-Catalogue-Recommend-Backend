@@ -33,6 +33,8 @@ from asset_validator.services.image_service import format_barcode_position
 from asset_validator.services.validation_service import (
     apply_check_failure_defaults,
     apply_tag_detection_to_output,
+    compare_tag_numbers,
+    decoded_values,
     retry_barcode_read,
     settle_failed_tag_check_from_decode,
 )
@@ -66,6 +68,79 @@ def _req_body_for_validation(
         "assetimage": asset_orig_b64,
         "barcodeimage": barcode_orig_b64,
     }
+
+
+def _decoded_payloads(decoded: list[dict[str, Any]] | None) -> list[str]:
+    """Payloads from ZXing entries (validation ``source=decoded`` or AA value/text)."""
+    vals = decoded_values(decoded)
+    if vals:
+        return vals
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in decoded or []:
+        val = str((entry or {}).get("value") or (entry or {}).get("text") or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def find_clear_decode_tag_match(
+    decoded: list[dict[str, Any]] | None,
+    user_tag_number: str,
+    request_id: str,
+) -> str | None:
+    """Return matched user tag when ZXing clearly matches (same rules as decode override).
+
+    Uses ``compare_tag_numbers(..., widened=False)`` — identical to the decode-outranks-vision
+    path inside ``apply_tag_detection_to_output``.
+    """
+    if not user_tag_number or not str(user_tag_number).strip():
+        return None
+    for value in _decoded_payloads(decoded):
+        status, _pct, matched = compare_tag_numbers(
+            value, user_tag_number, request_id, widened=False
+        )
+        if status == "Y":
+            return str(matched or value)
+    return None
+
+
+def apply_early_decode_tag_match(
+    *,
+    response: dict[str, Any],
+    decoded: list[dict[str, Any]],
+    user_tag_number: str,
+    matched_value: str,
+    request_id: str,
+    logger: StepLogger,
+    timings: dict[str, float],
+) -> None:
+    """Set tag match Y from a clear ZXing hit before Phase 1 arrives."""
+    t0 = time.perf_counter()
+    response["tagnumber"] = user_tag_number
+    vals = _decoded_payloads(decoded)
+    response["decodedtagnumbers"] = vals
+    response["decodedtagnumber"] = matched_value
+    response["detectedtagnumber"] = matched_value
+    response["detectedtagnumbers"] = [matched_value] + [v for v in vals if v != matched_value]
+    response["detectedtagnumbermatch"] = "Y"
+    response["detectedtagnumbermatchpercent"] = 100
+    response["matchedtagnumber"] = matched_value
+    response["tagnumbersource"] = "decoded"
+    response["multiplebarcodesdetected"] = len(vals) > 1
+    timings["tag_match"] = round((time.perf_counter() - t0) * 1000, 2)
+    logger.step(
+        "tag_match_early_decode",
+        latency_ms=timings["tag_match"],
+        match="Y",
+        percent=100,
+        source="decoded",
+        detected=matched_value,
+        decodedtagnumber=matched_value,
+        user_tag=user_tag_number,
+        request_id=request_id,
+    )
 
 
 def run_tag_match(

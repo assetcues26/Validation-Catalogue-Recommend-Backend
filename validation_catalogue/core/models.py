@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
+
+from asset_validator.utils.date_utils import format_acquisition_date, parse_acquisition_date
 
 
 @dataclass
@@ -16,6 +20,10 @@ class ValidationCatalogueRequest:
     tag_number: str | None = None
     categoryid: int | None = None
     assetclassid: int | None = None
+    # Optional cost inputs (validation aliases accepted at HTTP parse).
+    cost: float | None = None
+    acquisition_date: date | None = None
+    currency: str | None = None
     source: str = "multipart"  # multipart | json
 
     def user_asset_name(self) -> str:
@@ -32,6 +40,37 @@ class ValidationCatalogueRequest:
 
     def has_tag_number(self) -> bool:
         return bool(self.user_tag_number())
+
+
+def parse_optional_cost(value: Any) -> float | None:
+    """Same rules as validation-ai-backend AssetAnalysisRequest.parse_cost."""
+    if value is None or (isinstance(value, str) and not str(value).strip()):
+        return None
+    try:
+        cost = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"cost must be a positive number, got: {value!r}") from exc
+    if not math.isfinite(cost):
+        raise ValueError(f"cost must be a finite number, got: {value!r}")
+    if cost < 0:
+        raise ValueError("cost cannot be negative")
+    if cost > 1e18:
+        raise ValueError(f"cost is too large, got: {value!r}")
+    return cost
+
+
+def parse_optional_acquisition_date(value: Any) -> date | None:
+    """Same rules as validation-ai-backend (DD-MM-YYYY / ISO). Blank → None."""
+    if value is None or (isinstance(value, str) and not str(value).strip()):
+        return None
+    return parse_acquisition_date(value)
+
+
+def parse_optional_currency(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 RESPONSE_KEYS = (
@@ -75,6 +114,17 @@ RESPONSE_KEYS = (
     "recommendedmodel",
     "recommendation_confidence",
     "selection_reasoning",
+    # Stage D — cost (validation reuse; soft ManualReview on FAIL)
+    "cost",
+    "currency",
+    "acquisitiondate",
+    "cost_check",
+    "cost_lower_bound",
+    "cost_upper_bound",
+    "cost_range",
+    "predicted_cost",
+    "manual_review",
+    "manual_review_reasons",
     # Meta
     "request_id",
     "llm_provider",
@@ -95,6 +145,9 @@ def empty_response(
     user_asset_name: str | None = None,
     user_description: str | None = None,
     user_tag_number: str | None = None,
+    cost: float | None = None,
+    acquisition_date: date | None = None,
+    currency: str | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {k: None for k in RESPONSE_KEYS}
     body["request_id"] = request_id
@@ -104,17 +157,22 @@ def empty_response(
     body["user_asset_name"] = user_asset_name or None
     body["user_description"] = user_description or None
     body["user_tag_number"] = user_tag_number or None
+    body["cost"] = cost
+    body["acquisitiondate"] = format_acquisition_date(acquisition_date) if acquisition_date else None
+    body["currency"] = currency
     body["llm_provider"] = "gemini"
     body["timings_ms"] = {}
     body["llm_usage"] = None
     body["error"] = None
-    body["matching_ran"] = {"name_description": False, "tag": False}
+    body["matching_ran"] = {"name_description": False, "tag": False, "cost": False}
     body["pinecone_mode"] = None
+    body["manual_review"] = False
+    body["manual_review_reasons"] = []
     return body
 
 
 def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
-    """Public PascalCase API: user fields + LLM generation + match + Pinecone join."""
+    """Public PascalCase API: user fields + LLM generation + match + Pinecone join + cost."""
     return {
         # User-provided
         "UserAssetName": internal.get("user_asset_name"),
@@ -150,6 +208,17 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
         "MakeModelId": internal.get("makemodelid"),
         "MakeModel": internal.get("makemodel"),
         "PineconeMode": internal.get("pinecone_mode"),
+        # Cost (Stage D — soft ManualReview on FAIL)
+        "Cost": internal.get("cost"),
+        "Currency": internal.get("currency"),
+        "AcquisitionDate": internal.get("acquisitiondate"),
+        "CostCheck": internal.get("cost_check"),
+        "CostLowerBound": internal.get("cost_lower_bound"),
+        "CostUpperBound": internal.get("cost_upper_bound"),
+        "CostRange": internal.get("cost_range"),
+        "PredictedCost": internal.get("predicted_cost"),
+        "ManualReview": internal.get("manual_review"),
+        "ManualReviewReasons": internal.get("manual_review_reasons") or [],
         # Meta
         "request_id": internal.get("request_id"),
         "llm_provider": internal.get("llm_provider"),

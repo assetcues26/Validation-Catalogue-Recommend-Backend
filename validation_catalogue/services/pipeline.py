@@ -1,8 +1,8 @@
 """Validation and Catalogue Recommend — end-to-end orchestrator.
 
-Stage A  Generation          → Additional Asset FastAPI (through unified Phase 1)
-Stage B  Matching (optional) → validation-ai-backend name + tag stacks
-Stage C  Catalogue / Pinecone → Additional Asset FastAPI (+ identity when name match Y)
+Overlapped Stage A/B/C/D via ``stage_orchestrator``:
+  zxing ∥ Phase 1 → early name / early clear-decode tag → Pinecone after final name verdict
+  (tag may still run in parallel with Pinecone; cost LLM overlaps name/tag/catalogue).
 """
 
 from __future__ import annotations
@@ -13,10 +13,9 @@ from typing import Any
 from additional_asset.utils.logging_utils import StepLogger
 from additional_asset.utils import token_usage as aa_token_usage
 from asset_validator.utils import token_usage as val_token_usage
+from validation_catalogue.core.config import should_run_cost_stage
 from validation_catalogue.core.models import ValidationCatalogueRequest, empty_response
-from validation_catalogue.services.catalogue import run_catalogue_phase
-from validation_catalogue.services.generation import run_generation_phase
-from validation_catalogue.services.matching import run_matching_phase
+from validation_catalogue.services.stage_orchestrator import run_overlapped_stages
 
 
 def _merge_phase_buckets(
@@ -100,6 +99,9 @@ def run_validation_catalogue(
         user_asset_name=user_name or None,
         user_description=user_desc or None,
         user_tag_number=user_tag or None,
+        cost=req.cost,
+        acquisition_date=req.acquisition_date,
+        currency=req.currency,
     )
     response["timings_ms"] = timings
 
@@ -144,6 +146,7 @@ def _run_inner(
 ) -> dict[str, Any]:
     run_name = req.has_name_or_description()
     run_tag = req.has_tag_number()
+    run_cost = should_run_cost_stage(user_cost=req.cost)
 
     logger.step(
         "entry",
@@ -156,63 +159,32 @@ def _run_inner(
         has_user_asset_name=bool(user_name),
         has_user_description=bool(user_desc),
         has_user_tag=bool(user_tag),
+        has_cost=req.cost is not None,
+        has_acquisition_date=req.acquisition_date is not None,
+        currency=req.currency,
         user_asset_name_preview=(user_name[:80] if user_name else None),
         user_description_preview=(user_desc[:120] if user_desc else None),
         user_tag_preview=(user_tag[:64] if user_tag else None),
         run_name_match=run_name,
         run_tag_match=run_tag,
+        run_cost=run_cost,
         debug_log_file=logger.debug_file_path,
     )
 
-    # --- Stage A: Generation (Additional Asset) ---
-    logger.step("stage_a_generation_start")
-    gen = run_generation_phase(
+    # --- Overlapped Stage A/B/C/D ---
+    ok, err, _text_model, _vision_model = run_overlapped_stages(
+        response=response,
         asset_image_bytes=req.asset_image_bytes,
         barcode_image_bytes=req.barcode_image_bytes,
-        request_id=request_id,
-        logger=logger,
-        timings=timings,
-        response=response,
-    )
-    if not gen.ok:
-        response["error"] = gen.error
-        timings["total"] = round((time.perf_counter() - t_all) * 1000, 2)
-        logger.step(
-            "stage_a_generation_end",
-            ok=False,
-            error=gen.error,
-            total_ms=timings["total"],
-        )
-        logger.step("exit", total_ms=timings["total"], error=gen.error, early_exit=True)
-        return response
-    logger.step(
-        "stage_a_generation_end",
-        ok=True,
-        detectedAsset=response.get("detectedAsset"),
-        detected_description=response.get("detected_description"),
-        decoded_count=len(gen.decoded or []),
-        tagnumbersource=response.get("tagnumbersource"),
-    )
-
-    # --- Stage B: Matching (validation) — optional ---
-    logger.step(
-        "stage_b_matching_start",
+        user_name=user_name,
+        user_desc=user_desc,
+        user_tag=user_tag,
         run_name=run_name,
         run_tag=run_tag,
-    )
-    run_matching_phase(
-        response=response,
-        phase1=gen.phase1,
-        decoded=gen.decoded,
-        user_asset_name=user_name,
-        user_description=user_desc,
-        user_tag_number=user_tag,
-        run_name=run_name,
-        run_tag=run_tag,
-        asset_b64=gen.asset_b64,
-        barcode_b64=gen.barcode_b64,
-        asset_orig_b64=gen.asset_orig_b64,
-        barcode_orig_b64=gen.barcode_orig_b64,
+        run_cost=run_cost,
+        user_cost=req.cost,
+        acquisition_date=req.acquisition_date,
+        currency=req.currency,
         customerid=req.customerid,
         categoryid=req.categoryid,
         assetclassid=req.assetclassid,
@@ -220,14 +192,11 @@ def _run_inner(
         logger=logger,
         timings=timings,
     )
-    logger.step(
-        "stage_b_matching_end",
-        matching_ran=response.get("matching_ran"),
-        namedescriptionmatch=response.get("namedescriptionmatch"),
-        namedescriptionmatchpercent=response.get("namedescriptionmatchpercent"),
-        detectedtagnumbermatch=response.get("detectedtagnumbermatch"),
-        detectedtagnumbermatchpercent=response.get("detectedtagnumbermatchpercent"),
-    )
+    if not ok:
+        response["error"] = err
+        timings["total"] = round((time.perf_counter() - t_all) * 1000, 2)
+        logger.step("exit", total_ms=timings["total"], error=err, early_exit=True)
+        return response
 
     # Echo IDs (user-provided always win when set)
     response["customerid"] = req.customerid
@@ -236,36 +205,6 @@ def _run_inner(
     if req.assetclassid is not None:
         response["assetclassid"] = req.assetclassid
 
-    # --- Stage C: Catalogue / Pinecone (Additional Asset + identity gate) ---
-    logger.step(
-        "stage_c_catalogue_start",
-        namedescriptionmatch=response.get("namedescriptionmatch"),
-        use_user_identity=str(response.get("namedescriptionmatch") or "").upper() == "Y",
-    )
-    run_catalogue_phase(
-        response=response,
-        customerid=req.customerid,
-        categoryid=req.categoryid,
-        assetclassid=req.assetclassid,
-        user_asset_name=user_name,
-        user_description=user_desc,
-        text_model=gen.text_model,
-        vision_model=gen.vision_model,
-        request_id=request_id,
-        logger=logger,
-        timings=timings,
-    )
-    logger.step(
-        "stage_c_catalogue_end",
-        pinecone_mode=response.get("pinecone_mode"),
-        categoryname=response.get("categoryname"),
-        subcategoryname=response.get("subcategoryname"),
-        makemodel=response.get("makemodel"),
-        recommendedcategory=response.get("recommendedcategory"),
-        recommendedsubcategory=response.get("recommendedsubcategory"),
-        recommendedmakemodel=response.get("recommendedmakemodel"),
-    )
-
     timings["total"] = round((time.perf_counter() - t_all) * 1000, 2)
     logger.step(
         "exit",
@@ -273,6 +212,8 @@ def _run_inner(
         timings_ms=timings,
         namedescriptionmatch=response.get("namedescriptionmatch"),
         detectedtagnumbermatch=response.get("detectedtagnumbermatch"),
+        cost_check=response.get("cost_check"),
+        manual_review=response.get("manual_review"),
         pinecone_mode=response.get("pinecone_mode"),
         detectedAsset=response.get("detectedAsset"),
         error=response.get("error"),

@@ -2,12 +2,15 @@
 
 Reuses Additional Asset FastAPI phase-1 flow (image prep, blind-view/content-route,
 zxing, unified Phase 1, tag merge, condition) without Pinecone.
+
+Exposes ``begin_generation_phase`` so the pipeline can overlap zxing ∥ Phase 1 with
+later stages; ``run_generation_phase`` remains a wait-for-both wrapper.
 """
 
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +30,19 @@ from additional_asset.utils.helpers import truncate_for_phase2
 from additional_asset.utils.logging_utils import StepLogger
 from additional_asset.utils.token_usage import bind_request_usage, get_request_usage
 
+# Tag verdict fields preserved when Phase 1 lands after an early ZXing clear match.
+_TAG_VERDICT_KEYS = (
+    "detectedtagnumber",
+    "detectedtagnumbers",
+    "detectedtagnumbermatch",
+    "detectedtagnumbermatchpercent",
+    "matchedtagnumber",
+    "tagnumbersource",
+    "decodedtagnumber",
+    "decodedtagnumbers",
+    "multiplebarcodesdetected",
+)
+
 
 @dataclass
 class GenerationResult:
@@ -42,16 +58,41 @@ class GenerationResult:
     error: str | None = None
 
 
-def run_generation_phase(
+@dataclass
+class GenerationContext:
+    """Stage A setup with zxing / Phase 1 already submitted (not yet joined)."""
+
+    ok: bool
+    error: str | None = None
+    asset_b64: str = ""
+    barcode_b64: str = ""
+    asset_orig_b64: str = ""
+    barcode_orig_b64: str = ""
+    vision_model: Any = None
+    text_model: Any = None
+    content_route: bool = False
+    route_mode: str = ""
+    executor: ThreadPoolExecutor | None = None
+    fut_zxing: Future | None = None
+    fut_phase1: Future | None = None
+    phase1: dict[str, Any] = field(default_factory=dict)
+    decoded: list[dict[str, Any]] = field(default_factory=list)
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        if self.executor is not None:
+            self.executor.shutdown(wait=wait)
+            self.executor = None
+
+
+def begin_generation_phase(
     *,
     asset_image_bytes: bytes,
     barcode_image_bytes: bytes,
     request_id: str,
     logger: StepLogger,
     timings: dict[str, float],
-    response: dict[str, Any],
-) -> GenerationResult:
-    """Run Additional Asset Stage A through unified Phase 1 + tag/condition mapping."""
+) -> GenerationContext:
+    """Preprocess + route, then fire zxing ∥ unified Phase 1 without waiting."""
     logger.step(
         "generation_entry",
         asset_bytes=len(asset_image_bytes),
@@ -82,7 +123,7 @@ def run_generation_phase(
         )
     except Exception as exc:
         logger.step("preprocess", error=str(exc))
-        return GenerationResult(ok=False, error=f"IMAGE_PREPROCESS_FAILED: {exc}")
+        return GenerationContext(ok=False, error=f"IMAGE_PREPROCESS_FAILED: {exc}")
 
     preprocess_ms = round((time.perf_counter() - t0) * 1000, 2)
     timings["preprocess"] = preprocess_ms
@@ -94,9 +135,7 @@ def run_generation_phase(
     barcode_orig_b64 = bytes_to_b64(barcode_image_bytes)
 
     content_route = config.phase1_content_route_enabled()
-    phase1: dict[str, Any]
-    decoded: list[dict[str, Any]]
-    phase1_ms: float
+    usage = get_request_usage()
 
     if content_route:
         logger.step("blind_view", skipped=True, reason="PHASE1_CONTENT_ROUTE_ENABLED")
@@ -110,15 +149,14 @@ def run_generation_phase(
             tag_slot="upload_barcode",
             swapped=False,
         )
-
+        route_mode = "content_route"
         prompt = build_unified_phase1_content_route_prompt()
         images = [
             {"mime_type": "image/jpeg", "data": asset_b64},
             {"mime_type": "image/jpeg", "data": barcode_b64},
         ]
-        usage = get_request_usage()
 
-        def _zxing_barcode_only() -> tuple[list[dict[str, Any]], float]:
+        def _zxing() -> tuple[list[dict[str, Any]], float]:
             t_z = time.perf_counter()
             codes = order_decoded_prefer_tag_like(
                 decode_codes_from_image(
@@ -130,7 +168,7 @@ def run_generation_phase(
             )
             return codes, round((time.perf_counter() - t_z) * 1000, 2)
 
-        def _phase1_content_route() -> tuple[dict[str, Any], float]:
+        def _phase1() -> tuple[dict[str, Any], float]:
             bind_request_usage(usage)
             t_p = time.perf_counter()
             result = call_llm_with_retry(
@@ -143,32 +181,6 @@ def run_generation_phase(
             )
             return result, round((time.perf_counter() - t_p) * 1000, 2)
 
-        t_wall = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_zxing = pool.submit(_zxing_barcode_only)
-            fut_phase1 = pool.submit(_phase1_content_route)
-            decoded, zxing_ms = fut_zxing.result()
-            phase1, phase1_ms = fut_phase1.result()
-        wall_ms = round((time.perf_counter() - t_wall) * 1000, 2)
-        timings["zxing"] = zxing_ms
-        timings["unified_phase1"] = phase1_ms
-        timings["zxing_phase1_wall"] = wall_ms
-        logger.step(
-            "zxing",
-            latency_ms=zxing_ms,
-            mode="barcode_slot_only",
-            parallel_with="unified_phase1",
-            wall_ms=wall_ms,
-            codes=[
-                {
-                    "text": c.get("text") or c.get("value"),
-                    "format": c.get("format"),
-                    "image": c.get("image"),
-                    "type": c.get("type"),
-                }
-                for c in (decoded or [])
-            ],
-        )
     else:
         views: dict[str, str] = {}
         if config.blind_view_enabled():
@@ -211,37 +223,15 @@ def run_generation_phase(
         if routed_asset_meta.get("unusable"):
             logger.step("pixel_gate", asset_unusable=routed_asset_meta.get("unusable"))
 
+        route_mode = "legacy_slot_order" if not views else "legacy_blind_view"
         logger.step(
             "route",
-            mode="legacy_slot_order" if not views else "legacy_blind_view",
+            mode=route_mode,
             asset_slot=asset_slot,
             tag_slot=tag_slot,
             swapped=swapped,
         )
 
-        t0 = time.perf_counter()
-        decoded = decode_codes_from_image(
-            routed_tag_orig, user_tagnumber=None, request_id=request_id, label="tag"
-        )
-        if not decoded:
-            decoded = decode_codes_from_image(
-                slot_orig.get(asset_slot) or asset_orig_b64,
-                user_tagnumber=None,
-                request_id=request_id,
-                label="asset_slot_backup",
-            )
-        zxing_ms = round((time.perf_counter() - t0) * 1000, 2)
-        timings["zxing"] = zxing_ms
-        logger.step(
-            "zxing",
-            latency_ms=zxing_ms,
-            codes=[
-                {"text": c.get("text") or c.get("value"), "format": c.get("format")}
-                for c in (decoded or [])
-            ],
-        )
-
-        t0 = time.perf_counter()
         prompt = build_unified_phase1_prompt()
         if views:
             prompt += (
@@ -260,31 +250,81 @@ def run_generation_phase(
             {"mime_type": "image/jpeg", "data": routed_asset_b64},
             {"mime_type": "image/jpeg", "data": routed_tag_b64},
         ]
-        phase1 = call_llm_with_retry(
-            model,
-            prompt,
-            images=images,
-            max_tokens=compute_unified_max_tokens(),
-            response_mime_type="application/json",
-            usage_label="unified_phase1",
-        )
-        phase1_ms = round((time.perf_counter() - t0) * 1000, 2)
-        timings["unified_phase1"] = phase1_ms
+        asset_slot_orig = slot_orig.get(asset_slot) or asset_orig_b64
 
+        def _zxing() -> tuple[list[dict[str, Any]], float]:
+            t_z = time.perf_counter()
+            codes = decode_codes_from_image(
+                routed_tag_orig, user_tagnumber=None, request_id=request_id, label="tag"
+            )
+            if not codes:
+                codes = decode_codes_from_image(
+                    asset_slot_orig,
+                    user_tagnumber=None,
+                    request_id=request_id,
+                    label="asset_slot_backup",
+                )
+            return codes, round((time.perf_counter() - t_z) * 1000, 2)
+
+        def _phase1() -> tuple[dict[str, Any], float]:
+            bind_request_usage(usage)
+            t_p = time.perf_counter()
+            result = call_llm_with_retry(
+                model,
+                prompt,
+                images=images,
+                max_tokens=compute_unified_max_tokens(),
+                response_mime_type="application/json",
+                usage_label="unified_phase1",
+            )
+            return result, round((time.perf_counter() - t_p) * 1000, 2)
+
+    executor = ThreadPoolExecutor(max_workers=2)
+    fut_zxing = executor.submit(_zxing)
+    fut_phase1 = executor.submit(_phase1)
+    logger.step(
+        "zxing_phase1_started",
+        parallel=True,
+        mode=route_mode,
+        zxing_timeout_sec=config.gemini_call_timeout_sec(),
+    )
+
+    return GenerationContext(
+        ok=True,
+        asset_b64=asset_b64,
+        barcode_b64=barcode_b64,
+        asset_orig_b64=asset_orig_b64,
+        barcode_orig_b64=barcode_orig_b64,
+        vision_model=vision_model,
+        text_model=text_model,
+        content_route=content_route,
+        route_mode=route_mode,
+        executor=executor,
+        fut_zxing=fut_zxing,
+        fut_phase1=fut_phase1,
+    )
+
+
+def apply_phase1_to_response(
+    *,
+    response: dict[str, Any],
+    phase1: dict[str, Any],
+    decoded: list[dict[str, Any]] | None,
+    logger: StepLogger,
+    timings: dict[str, float],
+    phase1_ms: float,
+    route_mode: str,
+    preserve_tag_verdict: bool = False,
+) -> str | None:
+    """Map Phase 1 (+ optional decode) onto response. Returns error string or None."""
+    timings["unified_phase1"] = phase1_ms
     if phase1.get("error"):
         logger.step("unified_phase1", latency_ms=phase1_ms, error=phase1.get("error"))
-        return GenerationResult(
-            ok=False,
-            phase1=phase1,
-            decoded=decoded or [],
-            asset_b64=asset_b64,
-            barcode_b64=barcode_b64,
-            asset_orig_b64=asset_orig_b64,
-            barcode_orig_b64=barcode_orig_b64,
-            vision_model=vision_model,
-            text_model=text_model,
-            error=f"PHASE1_FAILED: {phase1.get('error')}",
-        )
+        return f"PHASE1_FAILED: {phase1.get('error')}"
+
+    saved_tag: dict[str, Any] = {}
+    if preserve_tag_verdict and str(response.get("detectedtagnumbermatch") or "").upper() == "Y":
+        saved_tag = {k: response.get(k) for k in _TAG_VERDICT_KEYS}
 
     response["imageAnalysis"] = phase1.get("imageAnalysis")
     response["detectedAsset"] = phase1.get("detectedAsset")
@@ -293,7 +333,6 @@ def run_generation_phase(
         phase1.get("condition") if isinstance(phase1.get("condition"), dict) else None,
         str(phase1.get("detectedAsset") or ""),
     )
-    # Extra Phase 1 fields useful for tag match / response completeness
     for key in (
         "barcodeposition",
         "barcodereadability",
@@ -305,33 +344,152 @@ def run_generation_phase(
             response[key] = phase1.get(key)
 
     tag_fields = merge_tag_fields(phase1, decoded)
-    response.update(tag_fields)
+    if saved_tag:
+        # ZXing clear-match win stays; only fill gaps from merge/phase1.
+        for key, value in tag_fields.items():
+            if response.get(key) is None and value is not None:
+                response[key] = value
+        for key, value in saved_tag.items():
+            if value is not None:
+                response[key] = value
+    else:
+        response.update(tag_fields)
 
     logger.step(
         "unified_phase1",
         latency_ms=phase1_ms,
-        mode=(
-            "content_route"
-            if content_route
-            else ("legacy_slot_order" if not config.blind_view_enabled() else "legacy_blind_view")
-        ),
+        mode=route_mode,
         detectedAsset=response.get("detectedAsset"),
         detected_description=response.get("detected_description"),
         imageAnalysis_preview=truncate_for_phase2(str(response.get("imageAnalysis") or ""), 200),
         condition_grade=(response.get("condition") or {}).get("grade")
         if isinstance(response.get("condition"), dict)
         else None,
-        tag=tag_fields,
+        tag={k: response.get(k) for k in ("decodedtagnumber", "detectedtagnumber", "tagnumbersource")},
+        preserved_early_tag=bool(saved_tag),
     )
+    return None
+
+
+def fill_tag_secondary_from_phase1(
+    response: dict[str, Any],
+    phase1: dict[str, Any],
+    logger: StepLogger | None = None,
+) -> None:
+    """After early decode match Y: fill Phase-1-only fields without touching verdict."""
+    for key in ("barcodeposition", "barcodereadability", "tag_number_status", "detected_codes"):
+        if response.get(key) is None and key in (phase1 or {}):
+            response[key] = phase1.get(key)
+    if logger is not None:
+        logger.step(
+            "tag_secondary_fill",
+            barcodeposition=response.get("barcodeposition"),
+            barcodereadability=response.get("barcodereadability"),
+            match=response.get("detectedtagnumbermatch"),
+            source=response.get("tagnumbersource"),
+        )
+
+
+def log_zxing_result(
+    *,
+    logger: StepLogger,
+    timings: dict[str, float],
+    decoded: list[dict[str, Any]],
+    zxing_ms: float,
+    route_mode: str,
+    wall_ms: float | None = None,
+    timed_out: bool = False,
+) -> None:
+    timings["zxing"] = zxing_ms
+    if wall_ms is not None:
+        timings["zxing_phase1_wall"] = wall_ms
+    logger.step(
+        "zxing",
+        latency_ms=zxing_ms,
+        mode=route_mode,
+        parallel_with="unified_phase1",
+        wall_ms=wall_ms,
+        timed_out=timed_out or None,
+        codes=[
+            {
+                "text": c.get("text") or c.get("value"),
+                "format": c.get("format"),
+                "image": c.get("image"),
+                "type": c.get("type"),
+            }
+            for c in (decoded or [])
+        ],
+    )
+
+
+def run_generation_phase(
+    *,
+    asset_image_bytes: bytes,
+    barcode_image_bytes: bytes,
+    request_id: str,
+    logger: StepLogger,
+    timings: dict[str, float],
+    response: dict[str, Any],
+) -> GenerationResult:
+    """Run Stage A through unified Phase 1 + tag/condition mapping (waits for both)."""
+    ctx = begin_generation_phase(
+        asset_image_bytes=asset_image_bytes,
+        barcode_image_bytes=barcode_image_bytes,
+        request_id=request_id,
+        logger=logger,
+        timings=timings,
+    )
+    if not ctx.ok:
+        return GenerationResult(ok=False, error=ctx.error)
+
+    assert ctx.fut_zxing is not None and ctx.fut_phase1 is not None
+    t_wall = time.perf_counter()
+    try:
+        decoded, zxing_ms = ctx.fut_zxing.result()
+        phase1, phase1_ms = ctx.fut_phase1.result()
+    finally:
+        ctx.shutdown(wait=True)
+
+    wall_ms = round((time.perf_counter() - t_wall) * 1000, 2)
+    log_zxing_result(
+        logger=logger,
+        timings=timings,
+        decoded=decoded or [],
+        zxing_ms=zxing_ms,
+        route_mode=ctx.route_mode,
+        wall_ms=wall_ms,
+    )
+    err = apply_phase1_to_response(
+        response=response,
+        phase1=phase1,
+        decoded=decoded or [],
+        logger=logger,
+        timings=timings,
+        phase1_ms=phase1_ms,
+        route_mode=ctx.route_mode,
+    )
+    if err:
+        return GenerationResult(
+            ok=False,
+            phase1=phase1,
+            decoded=decoded or [],
+            asset_b64=ctx.asset_b64,
+            barcode_b64=ctx.barcode_b64,
+            asset_orig_b64=ctx.asset_orig_b64,
+            barcode_orig_b64=ctx.barcode_orig_b64,
+            vision_model=ctx.vision_model,
+            text_model=ctx.text_model,
+            error=err,
+        )
 
     return GenerationResult(
         ok=True,
         phase1=phase1,
         decoded=decoded or [],
-        asset_b64=asset_b64,
-        barcode_b64=barcode_b64,
-        asset_orig_b64=asset_orig_b64,
-        barcode_orig_b64=barcode_orig_b64,
-        vision_model=vision_model,
-        text_model=text_model,
+        asset_b64=ctx.asset_b64,
+        barcode_b64=ctx.barcode_b64,
+        asset_orig_b64=ctx.asset_orig_b64,
+        barcode_orig_b64=ctx.barcode_orig_b64,
+        vision_model=ctx.vision_model,
+        text_model=ctx.text_model,
     )

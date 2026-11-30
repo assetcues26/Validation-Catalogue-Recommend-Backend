@@ -11,21 +11,38 @@ Orchestration-only code lives in `validation_catalogue/`.
 
 ## Pipeline
 
+Same Stage A / B / C / D business logic, orchestrated with **overlap** for lower latency
+(`validation_catalogue/services/stage_orchestrator.py`):
+
 ```
 POST /api/validation_catalogue
-  Stage A  Generation          ← additional_asset (through unified Phase 1)
-  Stage B  Matching (optional) ← asset_validator name + tag stacks
-  Stage C  Catalogue / Pinecone← additional_asset (+ identity when name match Y)
+  preprocess → blind_view → route
+       │
+       ├─ zxing ──────────┐  (parallel)
+       └─ unified Phase 1 ┘
+            │
+            ├─ Phase 1 ready → name match starts immediately
+            ├─ Phase 1 ready → cost LLM (when INCLUDE_COST_VALUATION + Cost rules)
+            ├─ ZXing clear user-tag hit → early tag Y (skip full tag stack)
+            ├─ ZXing miss/empty/timeout → full tag after Phase 1 + zxing settle
+            └─ final name verdict → Pinecone starts (tag/cost may still be running)
+
+  After catalogue + cost LLM: category policy + ManualReview (soft; never hard-fails)
+  HTTP response waits until name + tag + catalogue + cost finish
+  (hung ZXing may be abandoned after gemini_call_timeout_sec)
 ```
 
 | Stage | When | Source |
 |--------|------|--------|
-| A Generation | Always | AA unified Phase 1 + zxing + condition/tag merge |
-| B Name match | AssetName and/or Description present | validation Phase 1.5 + `_settle_name_check` |
-| B Tag match | TagNumber present | validation tag compare (consumes Stage A decode) |
-| C Pinecone | `INCLUDE_PINECONE_LOOKUP=true` | AA query/select/join; identity path if name match **Y** |
+| A Generation | Always | AA preprocess + blind view, then **zxing ∥ unified Phase 1**, tag/condition merge |
+| B Name match | AssetName and/or Description present | Starts as soon as Phase 1 is ready |
+| B Tag match | TagNumber present | Early Y on clear ZXing decode; else full tag after Phase 1 + zxing |
+| C Pinecone | `INCLUDE_PINECONE_LOOKUP=true` | Starts after **final name** verdict (not gated on tag) |
+| D Cost | `INCLUDE_COST_VALUATION=true` and (Cost present + check, or recommend-when-no-cost) | validation `run_cost_check` + bands; FAIL → **ManualReview** only |
 
-If **neither** name nor description nor tag is provided → Stage B is skipped.
+If **neither** name nor description nor tag is provided → Stage B is skipped; Pinecone can start after Phase 1.
+
+Settlement rules, prompts, and catalogue join are unchanged — only scheduling overlaps. Cost reuses validation-ai-backend logic; it does **not** fail the whole response.
 
 ### Pinecone when `NameDescriptionMatch == Y`
 
@@ -72,6 +89,9 @@ uvicorn main:app --host 0.0.0.0 --port 8001 --reload --log-level info
 | `Description` | Text | No |
 | `TagNumber` | Text | No |
 | `CategoryId` / `AssetClassId` | Text | No |
+| `Cost` / `AcquisitionCost` | Text | No (needed for cost **check**) |
+| `AcquisitionDate` | Text | No (DD-MM-YYYY or ISO) |
+| `Currency` | Text | No (else customer map / INR) |
 
 ---
 
@@ -82,10 +102,13 @@ uvicorn main:app --host 0.0.0.0 --port 8001 --reload --log-level info
 | `main.py` | HTTP + payload guards |
 | `validation_catalogue/core/models.py` | Request/response contract |
 | `validation_catalogue/core/payload_guards.py` | Size / type / magic-byte limits |
-| `validation_catalogue/services/pipeline.py` | Orchestration only |
-| `validation_catalogue/services/generation.py` | Stage A → AA |
-| `validation_catalogue/services/matching.py` | Stage B → validation |
+| `validation_catalogue/services/pipeline.py` | Entry + llm_usage merge |
+| `validation_catalogue/services/stage_orchestrator.py` | Overlapped A/B/C/D join |
+| `validation_catalogue/services/generation.py` | Stage A → AA (`begin_generation_phase`) |
+| `validation_catalogue/services/matching.py` | Stage B → validation (+ early decode tag) |
 | `validation_catalogue/services/catalogue.py` | Stage C → AA + identity gate |
+| `validation_catalogue/services/cost_check.py` | Stage D → validation cost reuse + ManualReview |
+| `validation_catalogue/core/config.py` | VCR env flags (`INCLUDE_COST_*`) |
 | `additional_asset/` | Vendored Additional Asset package |
 | `asset_validator/` | Vendored validation-ai-backend package |
 
@@ -116,7 +139,7 @@ uvicorn main:app --host 0.0.0.0 --port 8001 --reload --log-level info
 | Error responses | short detail, no raw body echo | — |
 | CORS | `*` → credentials **off**; restrict origins in prod | `CORS_ALLOW_ORIGINS` |
 
-These guards reject bad input **before** Stage A/B/C. Pipeline business logic is unchanged for valid requests.
+These guards reject bad input **before** Stage A/B/C/D. Pipeline business logic is unchanged for valid requests.
 
 ### Production recommendations
 
@@ -142,9 +165,14 @@ Useful flags:
 | `PHASE1_CONTENT_ROUTE_ENABLED` | `false` | Content-route Phase 1 vs legacy |
 | `BLIND_VIEW_ENABLED` | `true` | Legacy slot routing (2 Gemini calls, parallel) |
 | `INCLUDE_PINECONE_LOOKUP` | `true` | Stage C on/off |
+| `INCLUDE_COST_VALUATION` | `false` | Stage D master switch (cost LLM) |
+| `INCLUDE_COST_CHECK` | `true` | When Cost present, PASS/FAIL vs market band |
+| `INCLUDE_COST_RECOMMEND_WHEN_NO_COST` | `false` | When Cost absent, still return photo L–U |
 | `PHASE2_IMAGE_ANALYSIS_MAX_CHARS` | `350` | Truncate analysis for Pinecone / name inject |
 | `DEBUG_LOG_TO_FILE` | `true` | Write `debug/<request_id>.jsonl` |
 | `LOG_LEVEL` | `INFO` | Console verbosity |
+
+Cost FAIL → `ManualReview: true`, `ManualReviewReasons: ["cost_check"]`. Name/tag/catalogue and HTTP 200 are unchanged.
 
 ---
 
@@ -156,13 +184,13 @@ uvicorn main:app --host 0.0.0.0 --port 8001 --reload --log-level info
 
 - Console: StepLogger phases + Gemini 503/capacity **ERROR** lines  
 - File: `debug/<request_id>.jsonl`  
-- `llm_usage.by_phase` merges AA phases **and** validation `name_match_phase2`
+- `llm_usage.by_phase` merges AA phases **and** validation phases (`name_match_phase2`, `cost_check`, …)
 
 ---
 
 ## Response shape (public)
 
-Includes user echoes, LLM generation fields, match fields, joined catalogue ids/names, `MatchingRan`, `PineconeMode`, timings, `llm_usage`.
+Includes user echoes, LLM generation fields, match fields, joined catalogue ids/names, cost fields (`Cost`, `CostCheck`, bounds, `PredictedCost`), `ManualReview` / `ManualReviewReasons`, `MatchingRan` (incl. `cost`), `PineconeMode`, timings, `llm_usage`.
 
 Does **not** expose raw Recommended* selection fields or redundant `AssetName` alias (use `UserAssetName` + `DetectedAsset`).  
 `TagNumber` public object: `decodedtagnumber`, `detectedtagnumber`, `tagnumbersource`, `barcodereadability`, `barcodeposition`.

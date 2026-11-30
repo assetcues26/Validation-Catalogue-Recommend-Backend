@@ -23,7 +23,14 @@ from fastapi.responses import JSONResponse
 
 from additional_asset.core import config
 from additional_asset.utils.helpers import to_int_or_none
-from validation_catalogue.core.models import ValidationCatalogueRequest, to_external_response
+from validation_catalogue.core import config as vcr_config
+from validation_catalogue.core.models import (
+    ValidationCatalogueRequest,
+    parse_optional_acquisition_date,
+    parse_optional_cost,
+    parse_optional_currency,
+    to_external_response,
+)
 from validation_catalogue.core.payload_guards import (
     MAX_ASSET_NAME_CHARS,
     MAX_DESCRIPTION_CHARS,
@@ -229,6 +236,17 @@ async def _parse_multipart(request: Request) -> ValidationCatalogueRequest:
         ),
         categoryid=categoryid,
         assetclassid=assetclassid,
+        cost=parse_optional_cost(
+            form.get("cost") or form.get("Cost") or form.get("AcquisitionCost")
+        ),
+        acquisition_date=parse_optional_acquisition_date(
+            form.get("acquisitiondate")
+            or form.get("AcquisitionDate")
+            or form.get("acquisition_date")
+        ),
+        currency=parse_optional_currency(
+            form.get("currency") or form.get("Currency")
+        ),
         source="multipart",
     )
 
@@ -289,6 +307,11 @@ async def _parse_json(request: Request) -> ValidationCatalogueRequest:
         ),
         categoryid=categoryid,
         assetclassid=assetclassid,
+        cost=parse_optional_cost(pick("cost", "Cost", "AcquisitionCost")),
+        acquisition_date=parse_optional_acquisition_date(
+            pick("acquisitiondate", "AcquisitionDate", "acquisition_date")
+        ),
+        currency=parse_optional_currency(pick("currency", "Currency")),
         source="json",
     )
 
@@ -328,13 +351,14 @@ async def validation_catalogue(request: Request) -> JSONResponse:
 
     logging.info(
         "[%s] parsed source=%s customerid=%s has_name=%s has_desc=%s has_tag=%s "
-        "categoryid=%s assetclassid=%s asset_bytes=%s barcode_bytes=%s",
+        "has_cost=%s categoryid=%s assetclassid=%s asset_bytes=%s barcode_bytes=%s",
         request_id,
         parsed.source,
         parsed.customerid,
         bool(parsed.user_asset_name()),
         bool(parsed.user_description()),
         bool(parsed.user_tag_number()),
+        parsed.cost is not None,
         parsed.categoryid,
         parsed.assetclassid,
         len(parsed.asset_image_bytes or b""),
@@ -353,13 +377,15 @@ async def validation_catalogue(request: Request) -> JSONResponse:
         log_done = logging.error if err else logging.info
         usage = result.get("llm_usage") or {}
         log_done(
-            "[%s] done status=%s total_ms=%s name_match=%s tag_match=%s pinecone_mode=%s "
-            "llm_calls=%s by_phase=%s error=%s debug=%s",
+            "[%s] done status=%s total_ms=%s name_match=%s tag_match=%s cost_check=%s "
+            "manual_review=%s pinecone_mode=%s llm_calls=%s by_phase=%s error=%s debug=%s",
             request_id,
             status,
             (result.get("timings_ms") or {}).get("total"),
             result.get("namedescriptionmatch"),
             result.get("detectedtagnumbermatch"),
+            result.get("cost_check"),
+            result.get("manual_review"),
             result.get("pinecone_mode"),
             usage.get("llm_calls"),
             list((usage.get("by_phase") or {}).keys()),
@@ -380,6 +406,9 @@ async def health() -> JSONResponse:
         "model_active": config.gemini_model_name(),
         "text_model": config.gemini_text_model_name(),
         "pinecone_lookup": config.include_pinecone_lookup(),
+        "cost_valuation": vcr_config.include_cost_valuation(),
+        "cost_check": vcr_config.include_cost_check(),
+        "cost_recommend_when_no_cost": vcr_config.include_cost_recommend_when_no_cost(),
         "pixel_gate": config.blank_image_gate_enabled(),
         "phase1_content_route": config.phase1_content_route_enabled(),
         "blind_view": config.blind_view_enabled(),
