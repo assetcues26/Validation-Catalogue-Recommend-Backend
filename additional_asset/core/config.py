@@ -129,17 +129,19 @@ def prompt_cache_hoist() -> bool:
 def phase1_content_route_enabled() -> bool:
     """When true: skip blind-view Gemini calls; Phase 1 does content-based dual-image routing.
 
-    Uses phase1_unified_content_route.md + build_unified_phase1_content_route_prompt().
-    When false: legacy path (see blind_view_enabled).
+    Uses VCR_CONTENT_ROUTE_ENABLED (default true) so legacy Render deployments that copied
+    PHASE1_CONTENT_ROUTE_ENABLED=false from old .env.example still activate content routing
+    automatically; set VCR_CONTENT_ROUTE_ENABLED=false to force legacy blind-view routing.
     """
-    return _bool("PHASE1_CONTENT_ROUTE_ENABLED", "true")
+    if "VCR_CONTENT_ROUTE_ENABLED" in os.environ:
+        return _bool("VCR_CONTENT_ROUTE_ENABLED", "true")
+    return True
 
 
 def blind_view_enabled() -> bool:
-    """Legacy path only. When false: skip blind-view Gemini calls; use upload slot order.
-
-    Ignored when PHASE1_CONTENT_ROUTE_ENABLED=true (content-route already skips blind view).
-    """
+    """Legacy path only. Ignored when phase1_content_route_enabled() is true."""
+    if phase1_content_route_enabled():
+        return False
     return _bool("BLIND_VIEW_ENABLED", "false")
 
 
