@@ -24,18 +24,18 @@ def include_cost_recommend_when_no_cost() -> bool:
     return _bool("INCLUDE_COST_RECOMMEND_WHEN_NO_COST", "false")
 
 
-def cost_market_abs_tolerance() -> float:
-    """Absolute slack around market L–U (currency units). Outside → ManualReview, not FAIL.
+def cost_market_review_factor() -> float:
+    """Multiplicative slack around market L–U. Outside → ManualReview, not FAIL.
 
-    Default ₹2,000 so a printer valued 16–21k with a declared 1L is reviewed, not silently passed
-    by the wide major-discrepancy band.
+    Default **1.5**: accepted band is ``L/1.5 .. U×1.5``. A printer valued 16–21k with a
+    declared 1L is reviewed instead of silently passing on the wide major-discrepancy band.
     """
-    raw = os.getenv("COST_MARKET_ABS_TOLERANCE", "2000").strip()
+    raw = os.getenv("COST_MARKET_REVIEW_FACTOR", "1.5").strip()
     try:
         value = float(raw)
     except ValueError:
-        return 2000.0
-    return value if value >= 0 else 2000.0
+        return 1.5
+    return value if value >= 1.0 else 1.5
 
 
 def should_run_cost_stage(*, user_cost: float | None) -> bool:

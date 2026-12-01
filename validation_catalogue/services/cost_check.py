@@ -35,7 +35,7 @@ from asset_validator.utils.token_usage import (
     get_request_usage as get_val_usage,
 )
 from validation_catalogue.core.config import (
-    cost_market_abs_tolerance,
+    cost_market_review_factor,
     include_cost_check,
     should_run_cost_stage,
 )
@@ -54,33 +54,31 @@ def _as_float(value: Any) -> float | None:
 def _apply_manual_review_from_cost(response: dict[str, Any]) -> None:
     """VCR soft policy after category bands.
 
-    - Compare declared cost to market L–U ± COST_MARKET_ABS_TOLERANCE (default ₹2,000).
+    - Compare declared cost to market L–U × COST_MARKET_REVIEW_FACTOR (default 1.5 → L/1.5 .. U×1.5).
     - Outside that band → ManualReview with reason ``cost_check``, CostCheck stays PASS
       (never FAIL for a pricing mismatch — only placeholder / invalid cost FAILs).
-    - Invalid acquisition year/date → ManualReview with reason ``acquisition_date``.
+    - Invalid acquisition year/date → ManualReview with reason ``acquisition_date`` (same soft rule).
     """
     reasons: list[str] = []
     user_cost = _as_float(response.get("cost"))
     market_lo = _as_float(response.get("cost_lower_bound"))
     market_hi = _as_float(response.get("cost_upper_bound"))
-    tol = cost_market_abs_tolerance()
+    factor = cost_market_review_factor()
 
     if user_cost is not None and is_placeholder_cost(user_cost):
         response["cost_check"] = "FAIL"
         reasons.append("cost_check")
     elif user_cost is not None and market_lo is not None and market_hi is not None:
-        soft_lo = round(market_lo - tol, 2)
-        soft_hi = round(market_hi + tol, 2)
+        soft_lo = round(market_lo / factor, 2)
+        soft_hi = round(market_hi * factor, 2)
         if soft_lo > soft_hi:
             soft_lo, soft_hi = soft_hi, soft_lo
-        # Accepted range shown in the UI = market ± absolute tolerance (not the 4×/6× band).
+        # Accepted range shown in the UI = market × review factor (not the 4×/6× major band).
         response["cost_acceptance_lower"] = soft_lo
         response["cost_acceptance_upper"] = soft_hi
         response["cost_range"] = format_cost_range(soft_lo, soft_hi)
-        if soft_lo <= user_cost <= soft_hi:
-            response["cost_check"] = "PASS"
-        else:
-            response["cost_check"] = "PASS"
+        response["cost_check"] = "PASS"
+        if not (soft_lo <= user_cost <= soft_hi):
             reasons.append("cost_check")
     elif response.get("cost_check") == "FAIL":
         # Incomplete valuation / policy FAIL: still soft — review, do not hard-fail the check.
@@ -267,6 +265,8 @@ def run_cost_llm_phase(
         response["cost_upper_bound"] = cost_result.cost_upper_bound
         response["cost_range"] = cost_result.cost_range
         response["predicted_cost"] = cost_result.predicted_cost
+        response["model_release_year"] = cost_result.model_release_year
+        response["model_end_year"] = cost_result.model_end_year
         # Recommend mode: never set cost_check. Check mode: PASS/FAIL from server band.
         if check_mode:
             response["cost_check"] = cost_result.cost_check
@@ -292,6 +292,9 @@ def run_cost_llm_phase(
         if acquisition_date is not None:
             response["acquisitiondate"] = format_acquisition_date(acquisition_date)
             response["acquisition_date_valid"] = cost_result.acquisition_date_valid
+            response["acquisition_date_invalid_reason"] = (
+                cost_result.acquisition_date_invalid_reason
+            )
 
         logger.step(
             "cost_check_llm",
