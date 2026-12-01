@@ -12,6 +12,7 @@ import base64
 import io
 import logging
 import os
+import time
 
 # Soft import: a missing or broken native wheel must degrade to vision-only,
 # never take down the function app at import time.
@@ -124,7 +125,14 @@ def _has_trusted(results) -> bool:
     )
 
 
-def _read_symbols(image, request_id: str = "", label: str = "barcode"):
+def _read_symbols(
+    image,
+    request_id: str = "",
+    label: str = "barcode",
+    *,
+    cancel_event=None,
+    deadline: float | None = None,
+):
     """Plain read, then the enhancement ladder only if it found no TRUSTED symbol.
 
     A decode that succeeds first time costs exactly what it did before; the ladder is paid only
@@ -133,8 +141,20 @@ def _read_symbols(image, request_id: str = "", label: str = "barcode"):
     never be retried. When the ladder finds nothing trusted, the plain read is returned so the
     caller still logs what it ignored.
     """
-    plain = _zxing.read_barcodes(image.convert("RGB"))
+    if cancel_event is not None and cancel_event.is_set():
+        return []
+    plain_img = image
+    if max(image.size) > 2048:
+        from PIL import Image
+
+        plain_img = image.copy()
+        plain_img.thumbnail((2048, 2048), Image.BILINEAR)
+    plain = _zxing.read_barcodes(plain_img.convert("RGB"))
     if _has_trusted(plain) or not barcode_enhance_enabled():
+        return plain
+    if (cancel_event is not None and cancel_event.is_set()) or (
+        deadline is not None and time.perf_counter() >= deadline
+    ):
         return plain
 
     enhance_img = image
@@ -149,6 +169,10 @@ def _read_symbols(image, request_id: str = "", label: str = "barcode"):
         enhance_img.thumbnail((max_enh_edge, max_enh_edge), Image.BILINEAR)
 
     for index, (variant, kwargs) in enumerate(_enhanced_variants(enhance_img), start=1):
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            deadline is not None and time.perf_counter() >= deadline
+        ):
+            break
         try:
             results = _zxing.read_barcodes(variant, **kwargs)
         except Exception as e:  # a variant must never break the decode path
@@ -199,6 +223,9 @@ def decode_codes_from_image(
     user_tagnumber=None,
     request_id: str = "",
     label: str = "barcode",
+    *,
+    cancel_event=None,
+    deadline: float | None = None,
 ) -> list[dict]:
     """Decode every readable symbol in an image. Returns [] on any failure.
 
@@ -207,6 +234,8 @@ def decode_codes_from_image(
     """
     if not b64_string or _zxing is None or not barcode_decode_enabled():
         return []
+    if cancel_event is not None and cancel_event.is_set():
+        return []
 
     try:
         raw = bytes(b64_string) if isinstance(b64_string, (bytes, bytearray)) else base64.b64decode(b64_string)
@@ -214,7 +243,18 @@ def decode_codes_from_image(
             from PIL import Image
 
             with Image.open(buffer) as image:
-                results = _read_symbols(image, request_id, label)
+                if image.format == "JPEG" and max(image.size) > 4096:
+                    try:
+                        image.draft("RGB", (2048, 2048))
+                    except Exception:
+                        pass
+                results = _read_symbols(
+                    image,
+                    request_id,
+                    label,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                )
     except Exception as e:
         logging.warning(f"[{request_id}] Barcode decode failed on {label} image: {e}")
         return []

@@ -10,6 +10,7 @@ later stages; ``run_generation_phase`` remains a wait-for-both wrapper.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -104,6 +105,7 @@ class GenerationContext:
     fut_zxing: Future | None = None
     fut_phase1: Future | None = None
     fut_phase1_early: Future | None = None
+    zxing_cancel: threading.Event = field(default_factory=threading.Event, repr=False)
     phase1: dict[str, Any] = field(default_factory=dict)
     decoded: list[dict[str, Any]] = field(default_factory=list)
     _b64_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -131,6 +133,7 @@ class GenerationContext:
             return self._barcode_orig_b64
 
     def shutdown(self, *, wait: bool = True) -> None:
+        self.zxing_cancel.set()
         if self.executor is not None:
             self.executor.shutdown(wait=wait)
             self.executor = None
@@ -192,6 +195,8 @@ def begin_generation_phase(
     content_route = config.phase1_content_route_enabled()
     stream_early = vcr_config.phase1_stream_early_wave2_enabled()
     fut_phase1_early: Future | None = Future() if stream_early else None
+    zxing_cancel = threading.Event()
+    zxing_budget_sec = float(os.getenv("BARCODE_DECODE_BUDGET_SEC", "2.2") or "2.2")
     usage = get_request_usage()
 
     if content_route:
@@ -217,18 +222,23 @@ def begin_generation_phase(
             # Yield briefly so Wave-1 HTTPS payloads flush before C++ ZXing burns vCPU on fractional cloud cores.
             time.sleep(0.06)
             t_z = time.perf_counter()
+            z_deadline = t_z + zxing_budget_sec
             raw_codes = decode_codes_from_image(
                 barcode_image_bytes,
                 user_tagnumber=None,
                 request_id=request_id,
                 label="barcode",
+                cancel_event=zxing_cancel,
+                deadline=z_deadline,
             )
-            if not raw_codes:
+            if not raw_codes and not zxing_cancel.is_set() and time.perf_counter() < z_deadline:
                 raw_codes = decode_codes_from_image(
                     asset_image_bytes,
                     user_tagnumber=None,
                     request_id=request_id,
                     label="asset_slot_backup",
+                    cancel_event=zxing_cancel,
+                    deadline=z_deadline,
                 )
             codes = order_decoded_prefer_tag_like(raw_codes)
             return codes, round((time.perf_counter() - t_z) * 1000, 2)
@@ -385,6 +395,7 @@ def begin_generation_phase(
         fut_zxing=fut_zxing,
         fut_phase1=fut_phase1,
         fut_phase1_early=fut_phase1_early,
+        zxing_cancel=zxing_cancel,
     )
 
 
