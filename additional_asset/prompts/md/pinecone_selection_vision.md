@@ -39,7 +39,7 @@ LEVEL 3 — MODEL (product-line field on the SAME chosen row)
 Return category, subcategory, makemodel, and model from ONE candidate row. When makemodel is null, use any row with the chosen subcategory for category/subcategory values. Never invent values not in the list.
 
 EXAMPLES
-- Vision "ASUS Vivobook S laptop"; candidates include {makemodel:ASUS, model:VivoBook S14}, {makemodel:ASUS, model:VivoBook 15}, {makemodel:Asus, model:VivoBook S14} → pick one ASUS/Asus row with model VivoBook S14; return that makemodel + recommendedmodel "VivoBook S14".
+- Vision "ASUS Vivobook S laptop"; candidates include {{makemodel:ASUS, model:VivoBook S14}}, {{makemodel:ASUS, model:VivoBook 15}}, {{makemodel:Asus, model:VivoBook S14}} → pick one ASUS/Asus row with model VivoBook S14; return that makemodel + recommendedmodel "VivoBook S14".
 - Vision "ASUS Vivobook laptop"; candidates include LAPTOP makemodel VivoBook S14 (model empty), LAPTOPS Asus + model VivoBook S14 → either VivoBook S14 makemodel with model null, or Asus + recommendedmodel VivoBook S14 (never null subcategory).
 - Vision "HP Victus laptop"; candidates include LAPTOPS HP, LAPTOP hp → LAPTOPS (or LAPTOP) + HP / hp; model from that same row or null.
 - Vision "Lloyd split AC"; candidates only LG/Voltas/Carrier under AIR CONDITIONER → AIR CONDITIONER + makemodel null + model null.
