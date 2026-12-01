@@ -175,7 +175,7 @@ Useful flags:
 | `DEBUG_LOG_TO_FILE` | `true` | Write `debug/<request_id>.jsonl` |
 | `LOG_LEVEL` | `INFO` | Console verbosity |
 
-Cost FAIL → `ManualReview: true`, `ManualReviewReasons: ["cost_check"]`. Name/tag/catalogue and HTTP 200 are unchanged.
+Declared cost outside **market L–U ± `COST_MARKET_ABS_TOLERANCE`** (default **2000**) → `CostCheck: "PASS"` with `ManualReview: true`, `ManualReviewReasons: ["cost_check"]` (pricing mismatches are reviewed, not failed). Invalid acquisition year/date → adds `"acquisition_date"` to `ManualReviewReasons`. Placeholder/zero cost still `CostCheck: "FAIL"`. Name/tag/catalogue and HTTP 200 are unchanged.
 
 ---
 

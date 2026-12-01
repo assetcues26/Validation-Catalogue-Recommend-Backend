@@ -34,16 +34,72 @@ from asset_validator.utils.token_usage import (
     bind_request_usage as bind_val_usage,
     get_request_usage as get_val_usage,
 )
-from validation_catalogue.core.config import include_cost_check, should_run_cost_stage
+from validation_catalogue.core.config import (
+    cost_market_abs_tolerance,
+    include_cost_check,
+    should_run_cost_stage,
+)
+
+
+def _as_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number and abs(number) != float("inf") else None
 
 
 def _apply_manual_review_from_cost(response: dict[str, Any]) -> None:
-    """Soft fail: CostCheck FAIL → ManualReview; otherwise false / []."""
+    """VCR soft policy after category bands.
+
+    - Compare declared cost to market L–U ± COST_MARKET_ABS_TOLERANCE (default ₹2,000).
+    - Outside that band → ManualReview with reason ``cost_check``, CostCheck stays PASS
+      (never FAIL for a pricing mismatch — only placeholder / invalid cost FAILs).
+    - Invalid acquisition year/date → ManualReview with reason ``acquisition_date``.
+    """
     reasons: list[str] = []
-    if response.get("cost_check") == "FAIL":
+    user_cost = _as_float(response.get("cost"))
+    market_lo = _as_float(response.get("cost_lower_bound"))
+    market_hi = _as_float(response.get("cost_upper_bound"))
+    tol = cost_market_abs_tolerance()
+
+    if user_cost is not None and is_placeholder_cost(user_cost):
+        response["cost_check"] = "FAIL"
         reasons.append("cost_check")
-    response["manual_review"] = bool(reasons)
-    response["manual_review_reasons"] = reasons
+    elif user_cost is not None and market_lo is not None and market_hi is not None:
+        soft_lo = round(market_lo - tol, 2)
+        soft_hi = round(market_hi + tol, 2)
+        if soft_lo > soft_hi:
+            soft_lo, soft_hi = soft_hi, soft_lo
+        # Accepted range shown in the UI = market ± absolute tolerance (not the 4×/6× band).
+        response["cost_acceptance_lower"] = soft_lo
+        response["cost_acceptance_upper"] = soft_hi
+        response["cost_range"] = format_cost_range(soft_lo, soft_hi)
+        if soft_lo <= user_cost <= soft_hi:
+            response["cost_check"] = "PASS"
+        else:
+            response["cost_check"] = "PASS"
+            reasons.append("cost_check")
+    elif response.get("cost_check") == "FAIL":
+        # Incomplete valuation / policy FAIL: still soft — review, do not hard-fail the check.
+        response["cost_check"] = "PASS"
+        reasons.append("cost_check")
+
+    if response.get("acquisition_date_valid") is False:
+        reasons.append("acquisition_date")
+
+    # De-dupe while preserving order.
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for reason in reasons:
+        if reason not in seen:
+            seen.add(reason)
+            ordered.append(reason)
+
+    response["manual_review"] = bool(ordered)
+    response["manual_review_reasons"] = ordered
 
 
 def _apply_incomplete_cost_trust(
