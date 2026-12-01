@@ -14,25 +14,42 @@ from additional_asset.core import config
 def measure_frame_coverage(image) -> dict | None:
     try:
         small = image.convert("L")
-        small.thumbnail((256, 256))
-        px = sorted(small.getdata())
-        n = len(px)
+        small.thumbnail((256, 256), Image.Resampling.BILINEAR)
+        hist = small.histogram()
+        n = sum(hist)
         if not n:
             return None
-        median = px[n // 2]
+        target = n // 2
+        cum = 0
+        median = 0
+        for val, cnt in enumerate(hist):
+            cum += cnt
+            if cum > target:
+                median = val
+                break
+        dark_lvl = max(0, min(256, int(config.BLANK_IMAGE_DARK_LEVEL)))
+        tol = int(config.BLANK_IMAGE_FLAT_TOLERANCE)
+        lo = max(0, median - tol)
+        hi = min(255, median + tol)
         return {
-            "dark": sum(1 for v in px if v < config.BLANK_IMAGE_DARK_LEVEL) / n,
-            "flat": sum(1 for v in px if abs(v - median) <= config.BLANK_IMAGE_FLAT_TOLERANCE) / n,
+            "dark": sum(hist[:dark_lvl]) / n,
+            "flat": sum(hist[lo : hi + 1]) / n,
             "median": median,
         }
     except Exception:
         return None
 
 
-def is_frame_unusable(image, request_id: str = "", label: str = "asset") -> str | None:
+def is_frame_unusable(
+    image,
+    request_id: str = "",
+    label: str = "asset",
+    cov: dict | None = None,
+) -> str | None:
     if not config.blank_image_gate_enabled():
         return None
-    cov = measure_frame_coverage(image)
+    if cov is None:
+        cov = measure_frame_coverage(image)
     if cov is None:
         return None
     reason = None
@@ -65,23 +82,32 @@ def prepare_image_bytes(
         raise ValueError(f"{label} image exceeds 10MB limit")
 
     with Image.open(BytesIO(image_bytes)) as image:
+        orig_w, orig_h = image.width, image.height
+        orig_fmt = image.format
+        meta["width"] = orig_w
+        meta["height"] = orig_h
+        meta["format"] = orig_fmt
+        # DCT sub-block decode in libjpeg-turbo before rasterizing multi-megapixel JPEGs
+        # (keeps >= 2x target edge before LANCZOS downsample for identical sharpness).
+        if orig_fmt == "JPEG" and max(orig_w, orig_h) > max_edge * 2:
+            try:
+                image.draft("RGB", (max_edge * 2, max_edge * 2))
+            except Exception:
+                pass
         image.load()
-        meta["width"] = image.width
-        meta["height"] = image.height
-        meta["format"] = image.format
-        cov = measure_frame_coverage(image)
+
+        work = image.convert("RGB")
+        if work.width > max_edge or work.height > max_edge:
+            work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
+        cov = measure_frame_coverage(work)
         if cov:
             meta["dark"] = round(cov["dark"], 4)
             meta["flat"] = round(cov["flat"], 4)
-        unusable = is_frame_unusable(image, request_id, label)
-        meta["unusable"] = unusable
+        meta["unusable"] = is_frame_unusable(work, request_id, label, cov=cov)
 
-        needs_resize = image.width > max_edge or image.height > max_edge
-        work = image.convert("RGB")
-        if needs_resize:
-            work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
         buf = BytesIO()
-        work.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        work.save(buf, format="JPEG", quality=jpeg_quality)
         out = buf.getvalue()
         meta["output_bytes"] = len(out)
         meta["output_width"] = work.width

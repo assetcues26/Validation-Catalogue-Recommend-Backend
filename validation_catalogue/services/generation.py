@@ -214,6 +214,8 @@ def begin_generation_phase(
         ]
 
         def _zxing() -> tuple[list[dict[str, Any]], float]:
+            # Yield briefly so Wave-1 HTTPS payloads flush before C++ ZXing burns vCPU on fractional cloud cores.
+            time.sleep(0.06)
             t_z = time.perf_counter()
             raw_codes = decode_codes_from_image(
                 barcode_image_bytes,
