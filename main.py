@@ -97,14 +97,81 @@ app = FastAPI(
 def _on_startup() -> None:
     # Uvicorn may reconfigure logging after import; re-apply so console stays useful.
     configure_logging()
-    logging.getLogger("validation_catalogue").info(
+    log = logging.getLogger("validation_catalogue")
+    log.info(
         "validation-catalogue logging ready level=%s debug_file=%s "
-        "max_body=%s max_image=%s",
+        "max_body=%s max_image=%s thinking=%s content_route=%s spec_wave2=%s spec_pc_w1=%s",
         config.log_level(),
         config.debug_log_to_file(),
         MAX_REQUEST_BODY_BYTES,
         MAX_IMAGE_BYTES,
+        config.gemini_thinking_level() or "default",
+        config.phase1_content_route_enabled(),
+        vcr_config.speculative_wave2_enabled(),
+        vcr_config.speculative_pinecone_wave1_enabled(),
     )
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import date as _date
+
+        from additional_asset.prompts.builders import build_unified_phase1_content_route_prompt
+        from additional_asset.services.gemini_client import (
+            generate_embedding,
+            get_genai_client,
+            get_shared_models,
+            warm_explicit_caches,
+        )
+        from additional_asset.services.pinecone_service import get_pinecone_index
+        from asset_validator.core.market import market_for_request
+        from asset_validator.prompts.checks import build_name_match_phase2_prompt
+        from asset_validator.prompts.cost_date import build_cost_date_prompt
+        from asset_validator.services.gemini_service import get_genai_client as get_val_client
+
+        get_shared_models()
+        g_client = get_genai_client()
+        get_val_client()
+        m_name = config.gemini_model_name()
+        with ThreadPoolExecutor(max_workers=8) as warm_pool:
+            futs = [warm_pool.submit(g_client.models.get, model=m_name) for _ in range(6)]
+            if config.include_pinecone_lookup():
+                futs.append(warm_pool.submit(lambda: get_pinecone_index().describe_index_stats()))
+                futs.append(warm_pool.submit(generate_embedding, "laptop", "startup_warmup"))
+            for f in futs:
+                f.result()
+        cached_cnt = 0
+        if vcr_config.gemini_explicit_cache_enabled():
+            mkt, _ = market_for_request({}, "startup")
+            warm_list = [
+                (
+                    m_name,
+                    build_name_match_phase2_prompt(
+                        user_asset_name="x",
+                        user_description="x",
+                        detected_asset="",
+                        image_analysis="",
+                        barcode_position="",
+                    ),
+                    "name_match_phase2",
+                ),
+                (
+                    m_name,
+                    build_cost_date_prompt(
+                        "x",
+                        "x",
+                        acquisition_date=_date(2024, 1, 1),
+                        use_user_identity=False,
+                        market=mkt,
+                    ),
+                    "cost_check",
+                ),
+            ]
+            cached_cnt = warm_explicit_caches(warm_list)
+        log.info(
+            "startup warmup complete (6 Gemini TLS sockets + embedding + Pinecone + %s explicit caches)",
+            cached_cnt,
+        )
+    except Exception as exc:
+        log.warning("startup warmup non-fatal warning: %s", exc)
 
 
 # CORS: never pair allow_credentials=True with wildcard origins.
@@ -412,6 +479,11 @@ async def health() -> JSONResponse:
         "pixel_gate": config.blank_image_gate_enabled(),
         "phase1_content_route": config.phase1_content_route_enabled(),
         "blind_view": config.blind_view_enabled(),
+        "thinking_level": config.gemini_thinking_level() or "default",
+        "explicit_cache": vcr_config.gemini_explicit_cache_enabled(),
+        "wave1_name": vcr_config.wave1_name_match_enabled(),
+        "stream_early_wave2": vcr_config.phase1_stream_early_wave2_enabled(),
+        "speculative_wave2": vcr_config.speculative_wave2_enabled(),
         "accept_multipart": config.accept_multipart(),
         "accept_json": config.accept_json(),
         "limits": {

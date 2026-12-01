@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -11,6 +12,7 @@ from additional_asset.core import config
 from additional_asset.services.gemini_client import generate_embedding
 
 _index = None
+_index_lock = threading.Lock()
 
 
 def _metadata_id(value) -> int | None:
@@ -39,15 +41,18 @@ def get_pinecone_index():
     global _index
     if _index is not None:
         return _index
-    api_key = os.getenv("PINECONE_API_KEY", "").strip()
-    name = config.pinecone_index_name()
-    if not api_key or not name:
-        raise ValueError("PINECONE_API_KEY and PINECONE_INDEX_NAME are required for lookup")
-    from pinecone import Pinecone
+    with _index_lock:
+        if _index is not None:
+            return _index
+        api_key = os.getenv("PINECONE_API_KEY", "").strip()
+        name = config.pinecone_index_name()
+        if not api_key or not name:
+            raise ValueError("PINECONE_API_KEY and PINECONE_INDEX_NAME are required for lookup")
+        from pinecone import Pinecone
 
-    pc = Pinecone(api_key=api_key)
-    _index = pc.Index(name)
-    return _index
+        pc = Pinecone(api_key=api_key)
+        _index = pc.Index(name)
+        return _index
 
 
 def query_pinecone_masterdata(
@@ -81,7 +86,7 @@ def query_pinecone_masterdata(
         t1 = time.perf_counter()
         results = index.query(
             vector=embedding,
-            top_k=top_k or config.PINECONE_TOP_K,
+            top_k=top_k or config.pinecone_top_k(),
             filter=metadata_filter,
             include_metadata=True,
         )
@@ -125,6 +130,37 @@ _BLANK_MAKEMODEL = frozenset({"", "na", "n/a", "null", "none", "-", "nil", "unkn
 
 def _norm_pinecone_value(value) -> str:
     return str(value or "").strip().casefold()
+
+
+def clear_top1_selection(candidates: list[dict]) -> dict | None:
+    """If rank-1 is unambiguously ahead, build a selection dict without an LLM call.
+
+    Gated by callers via ``pinecone_select_skip_if_clear()``. Used for R&D latency
+    profiles; production keeps the selection LLM unless that flag is enabled.
+    """
+    if not candidates:
+        return None
+    ranked = sorted(candidates, key=lambda c: float(c.get("_score") or 0), reverse=True)
+    top = ranked[0]
+    s0 = float(top.get("_score") or 0)
+    s1 = float(ranked[1].get("_score") or 0) if len(ranked) > 1 else 0.0
+    if s0 < config.pinecone_select_clear_min_score():
+        return None
+    if len(ranked) > 1 and (s0 - s1) < config.pinecone_select_clear_margin():
+        return None
+    model = top.get("model")
+    if makemodel_is_blank(model):
+        model = None
+    return {
+        "recommendedcategory": top.get("category") or top.get("categoryname"),
+        "recommendedsubcategory": top.get("subcategory"),
+        "recommendedmakemodel": top.get("makemodel") or top.get("makemodelname"),
+        "recommendedmodel": model,
+        "recommendation_confidence": max(50, min(95, int(round(s0 * 100)))),
+        "selection_reasoning": (
+            f"clear top-1 (score={s0:.4f}, margin={s0 - s1:.4f}); select LLM skipped"
+        ),
+    }
 
 
 def makemodel_is_blank(value) -> bool:

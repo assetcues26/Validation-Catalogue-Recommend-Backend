@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import logging
 import os
 import threading
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from google import genai
 from google.genai import types
@@ -21,6 +23,134 @@ from additional_asset.utils.token_usage import extract_gemini_usage, record_usag
 _client = None
 _configured = False
 _lock = threading.Lock()
+_explicit_caches: dict[tuple[str, str], tuple[str, float]] = {}
+_explicit_cache_inflight: set[tuple[str, str]] = set()
+_explicit_cache_lock = threading.Lock()
+_EXPLICIT_CACHE_TTL_SEC = 3600
+
+_HOIST_MARKERS: dict[str, tuple[str, ...]] = {
+    # Note: unified_phase1 stays single-turn (unsplit) so dual-image sticker-vs-brand
+    # attention is 100% identical to baseline (still gets ~2,009 implicit cached tokens).
+    "name_match_phase2": ("\n\n**INPUT DATA:**",),
+    "cost_check": ("\n\nContext (from vision",),
+}
+
+
+def _explicit_cache_enabled() -> bool:
+    return os.getenv("GEMINI_EXPLICIT_CACHE_ENABLED", "true").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def split_hoisted_prompt(prompt: str, usage_label: str | None) -> tuple[str, str] | None:
+    """Split a hoisted prompt into (static_prefix, variable_tail) when eligible."""
+    if not usage_label or not _explicit_cache_enabled():
+        return None
+    markers = _HOIST_MARKERS.get(usage_label)
+    if not markers:
+        return None
+    for marker in markers:
+        idx = prompt.rfind(marker)
+        if idx >= 4000:
+            return prompt[:idx], prompt[idx + 2 :]
+    return None
+
+
+def _create_explicit_cache_sync(model_name: str, static_prefix: str) -> str | None:
+    _ensure_configured()
+    key_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()[:16]
+    cache_key = (model_name, key_hash)
+    try:
+        created = _client.caches.create(
+            model=model_name,
+            config=types.CreateCachedContentConfig(
+                contents=[static_prefix],
+                ttl=f"{_EXPLICIT_CACHE_TTL_SEC}s",
+            ),
+        )
+        name = getattr(created, "name", None)
+        if name:
+            with _explicit_cache_lock:
+                _explicit_caches[cache_key] = (name, time.monotonic() + _EXPLICIT_CACHE_TTL_SEC)
+            logging.info(
+                "explicit cache ready model=%s hash=%s name=%s tokens=%s",
+                model_name,
+                key_hash,
+                name,
+                getattr(getattr(created, "usage_metadata", None), "total_token_count", None),
+            )
+            return name
+    except Exception as exc:
+        logging.warning("explicit cache create skipped model=%s hash=%s: %s", model_name, key_hash, exc)
+    finally:
+        with _explicit_cache_lock:
+            _explicit_cache_inflight.discard(cache_key)
+    return None
+
+
+def lookup_explicit_cache(model_name: str, static_prefix: str) -> str | None:
+    """Non-blocking lookup; triggers background creation/refresh when needed."""
+    if not _explicit_cache_enabled():
+        return None
+    key_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()[:16]
+    cache_key = (model_name, key_hash)
+    now = time.monotonic()
+    need_bg = False
+    hit_name: str | None = None
+    with _explicit_cache_lock:
+        entry = _explicit_caches.get(cache_key)
+        if entry is not None:
+            cname, exp = entry
+            if exp > now + 60:
+                hit_name = cname
+            if exp < now + 300 and cache_key not in _explicit_cache_inflight:
+                _explicit_cache_inflight.add(cache_key)
+                need_bg = True
+        elif cache_key not in _explicit_cache_inflight:
+            _explicit_cache_inflight.add(cache_key)
+            need_bg = True
+    if need_bg:
+        threading.Thread(
+            target=_create_explicit_cache_sync,
+            args=(model_name, static_prefix),
+            daemon=True,
+        ).start()
+    return hit_name
+
+
+def invalidate_explicit_cache(model_name: str, static_prefix: str) -> None:
+    key_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()[:16]
+    with _explicit_cache_lock:
+        _explicit_caches.pop((model_name, key_hash), None)
+
+
+def warm_explicit_caches(prompts_with_labels: list[tuple[str, str, str]]) -> int:
+    """Synchronously warm [(model_name, prompt, usage_label), ...] in parallel at startup."""
+    if not _explicit_cache_enabled() or not prompts_with_labels:
+        return 0
+    jobs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for m_name, full_prompt, label in prompts_with_labels:
+        sp = split_hoisted_prompt(full_prompt, label)
+        if not sp:
+            continue
+        static_prefix, _ = sp
+        key_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()[:16]
+        ck = (m_name, key_hash)
+        if ck in seen:
+            continue
+        seen.add(ck)
+        with _explicit_cache_lock:
+            _explicit_cache_inflight.add(ck)
+        jobs.append((m_name, static_prefix))
+    if not jobs:
+        return 0
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        results = list(pool.map(lambda j: _create_explicit_cache_sync(j[0], j[1]), jobs))
+    return sum(1 for r in results if r)
 
 api_usage_tracker = {
     "daily_calls": 0,
@@ -144,6 +274,7 @@ def call_llm_with_retry(
     retries: int | None = None,
     response_mime_type: str | None = "application/json",
     usage_label: str | None = None,
+    on_stream_text: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Call Gemini; return parsed JSON dict or {"error": ...}."""
     _ensure_configured()
@@ -169,8 +300,23 @@ def call_llm_with_retry(
     }
     if response_mime_type == "application/json":
         config_kwargs["response_mime_type"] = "application/json"
+    thinking_lvl = config.gemini_thinking_level()
+    if thinking_lvl and hasattr(types, "ThinkingConfig") and hasattr(types, "ThinkingLevel"):
+        lvl_enum = getattr(types.ThinkingLevel, thinking_lvl, None)
+        if lvl_enum is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=lvl_enum)
+    media_res = config.gemini_media_resolution()
+    if images and media_res and hasattr(types, "MediaResolution"):
+        mr_enum = getattr(types.MediaResolution, f"MEDIA_RESOLUTION_{media_res}", None) or getattr(
+            types.MediaResolution, media_res, None
+        )
+        if mr_enum is not None:
+            config_kwargs["media_resolution"] = mr_enum
     if timeout_sec > 0:
-        config_kwargs["http_options"] = types.HttpOptions(timeout=int(timeout_sec * 1000))
+        http_kw: dict[str, Any] = {"timeout": int(timeout_sec * 1000)}
+        if hasattr(types, "HttpRetryOptions"):
+            http_kw["retry_options"] = types.HttpRetryOptions(attempts=1)
+        config_kwargs["http_options"] = types.HttpOptions(**http_kw)
     generation_config = types.GenerateContentConfig(**config_kwargs)
 
     last_error = None
@@ -178,20 +324,65 @@ def call_llm_with_retry(
     for attempt in range(1, retries + 1):
         try:
             _record_api_call()
-            contents = _build_contents(attempt_prompt, images)
-            response = _client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=generation_config,
-            )
-            if usage_label:
+            effective_cfg = generation_config
+            effective_prompt = attempt_prompt
+            split_pair = split_hoisted_prompt(attempt_prompt, usage_label) if attempt == 1 else None
+            cached_name = lookup_explicit_cache(model_name, split_pair[0]) if split_pair else None
+            if cached_name and split_pair:
+                effective_prompt = split_pair[1]
+                cfg_copy = dict(config_kwargs)
+                cfg_copy["cached_content"] = cached_name
+                effective_cfg = types.GenerateContentConfig(**cfg_copy)
+
+            contents = _build_contents(effective_prompt, images)
+            try:
+                if on_stream_text is not None:
+                    chunks_text: list[str] = []
+                    last_chunk = None
+                    for chunk in _client.models.generate_content_stream(
+                        model=model_name,
+                        contents=contents,
+                        config=effective_cfg,
+                    ):
+                        last_chunk = chunk
+                        ct = getattr(chunk, "text", None)
+                        if ct:
+                            chunks_text.append(ct)
+                            try:
+                                on_stream_text("".join(chunks_text))
+                            except Exception:
+                                pass
+                    raw_text = "".join(chunks_text).strip()
+                    usage_source = last_chunk
+                else:
+                    response = _client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=effective_cfg,
+                    )
+                    raw_text = (response.text or "").strip()
+                    usage_source = response
+            except Exception:
+                if cached_name and split_pair:
+                    invalidate_explicit_cache(model_name, split_pair[0])
+                    contents = _build_contents(attempt_prompt, images)
+                    response = _client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=generation_config,
+                    )
+                    raw_text = (response.text or "").strip()
+                    usage_source = response
+                else:
+                    raise
+
+            if usage_label and usage_source is not None:
                 record_usage(
                     usage_label,
                     model_name,
-                    extract_gemini_usage(response),
+                    extract_gemini_usage(usage_source),
                     has_images=bool(images),
                 )
-            raw_text = (response.text or "").strip()
             parsed = _parse_json_object(raw_text)
             logging.info(
                 "[%s] gemini ok model=%s attempt=%s",

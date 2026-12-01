@@ -424,6 +424,9 @@ def run_cost_check(
     if has_vision_context:
         llm_images = None
         mode = "text-only-identity" if use_user_identity else "text-only"
+        # cost_date_standalone*.md already include the 12-key cost JSON schema and
+        # hoist_variable_context; appending output_schema_cost.md duplicated 10 vision keys
+        # and broke Gemini prefix caching.
         prompt = build_cost_date_prompt(
             detected_asset,
             truncate_for_phase2(image_analysis),
@@ -433,7 +436,7 @@ def run_cost_check(
             user_description=user_description,
             market=market,
             **declared,
-        ) + load_cost_output_schema(market)
+        )
     else:
         llm_images = image_parts
         mode = "identity-assisted" if use_user_identity else "image-only"

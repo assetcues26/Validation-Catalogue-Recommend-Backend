@@ -21,6 +21,7 @@ from additional_asset.services.gemini_client import call_llm_with_retry, get_sha
 from additional_asset.services.image_service import bytes_to_b64, prepare_image_bytes
 from additional_asset.services.pinecone_service import (
     candidate_for_pick,
+    clear_top1_selection,
     ids_from_candidate,
     makemodel_is_blank,
     query_pinecone_masterdata,
@@ -424,7 +425,7 @@ def _run_additional_asset_inner(
                 "categoryid": req.categoryid,
                 "assetclassid": req.assetclassid,
             },
-            top_k=config.PINECONE_TOP_K,
+            top_k=config.pinecone_top_k(),
         )
         candidates, embed_ms, query_ms = query_pinecone_masterdata(
             search_text,
@@ -472,23 +473,41 @@ def _run_additional_asset_inner(
             logger.step("pinecone_select", result="null", reason="no_hits")
         else:
             t0 = time.perf_counter()
-            selection_prompt = build_pinecone_selection_prompt(
-                detected_asset=detected_asset,
-                detected_description=detected_description,
-                candidate_summary=json.dumps(cand_summary, separators=(",", ":")),
+            select_via = "llm"
+            selection: dict
+            # R&D latency: skip selection LLM when top-1 is unambiguous (env-gated).
+            clear = (
+                clear_top1_selection(candidates)
+                if config.pinecone_select_skip_if_clear()
+                else None
             )
-            selection = call_llm_with_retry(
-                text_model or model,
-                selection_prompt,
-                images=None,
-                max_tokens=350,
-                response_mime_type="application/json",
-                usage_label="pinecone_selection",
-            )
-            sel_ms = round((time.perf_counter() - t0) * 1000, 2)
+            if clear is not None:
+                selection = clear
+                select_via = "clear_top1"
+                sel_ms = round((time.perf_counter() - t0) * 1000, 2)
+            else:
+                selection_prompt = build_pinecone_selection_prompt(
+                    detected_asset=detected_asset,
+                    detected_description=detected_description,
+                    candidate_summary=json.dumps(cand_summary, separators=(",", ":")),
+                )
+                selection = call_llm_with_retry(
+                    text_model or model,
+                    selection_prompt,
+                    images=None,
+                    max_tokens=350,
+                    response_mime_type="application/json",
+                    usage_label="pinecone_selection",
+                )
+                sel_ms = round((time.perf_counter() - t0) * 1000, 2)
             timings["pinecone_select"] = sel_ms
             if selection.get("error"):
-                logger.step("pinecone_select", latency_ms=sel_ms, error=selection.get("error"))
+                logger.step(
+                    "pinecone_select",
+                    latency_ms=sel_ms,
+                    error=selection.get("error"),
+                    select_via=select_via,
+                )
             else:
                 blank_mm = makemodel_is_blank(selection.get("recommendedmakemodel"))
                 # Hierarchy: null subcategory → null both; blank/unjoinable makemodel → keep sub
@@ -509,6 +528,7 @@ def _run_additional_asset_inner(
                 logger.step(
                     "pinecone_select",
                     latency_ms=sel_ms,
+                    select_via=select_via,
                     selection={
                         "recommendedcategory": selection.get("recommendedcategory"),
                         "recommendedsubcategory": selection.get("recommendedsubcategory"),

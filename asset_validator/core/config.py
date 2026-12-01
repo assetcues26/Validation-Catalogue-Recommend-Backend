@@ -3,16 +3,14 @@
 
 import os
 
-ASSET_IMAGE_MAX_EDGE = int(os.getenv("ASSET_IMAGE_MAX_EDGE", "896"))
-BARCODE_IMAGE_MAX_EDGE = int(os.getenv("BARCODE_IMAGE_MAX_EDGE", "768"))
-IMAGE_JPEG_QUALITY = int(os.getenv("IMAGE_JPEG_QUALITY", "80"))
+ASSET_IMAGE_MAX_EDGE = int(os.getenv("ASSET_IMAGE_MAX_EDGE", "1024"))
+BARCODE_IMAGE_MAX_EDGE = int(os.getenv("BARCODE_IMAGE_MAX_EDGE", "1024"))
+IMAGE_JPEG_QUALITY = int(os.getenv("IMAGE_JPEG_QUALITY", "82"))
 BARCODE_JPEG_QUALITY = int(os.getenv("BARCODE_JPEG_QUALITY", "90"))
 PINECONE_TOP_K = int(os.getenv("PINECONE_TOP_K", "10"))
 PHASE2_IMAGE_ANALYSIS_MAX_CHARS = int(os.getenv("PHASE2_IMAGE_ANALYSIS_MAX_CHARS", "350"))
 GEMINI_MIN_CALL_TIMEOUT_SEC = 10  # google-genai minimum HTTP deadline
-# 30s covers real vision latency (10-25s) while a hung call gives up fast enough to
-# fit multiple calls + retries inside the 120s functionTimeout (see host.json).
-GEMINI_CALL_TIMEOUT_SEC = float(os.getenv("GEMINI_CALL_TIMEOUT_SEC", "30"))
+GEMINI_CALL_TIMEOUT_SEC = float(os.getenv("GEMINI_CALL_TIMEOUT_SEC", "10"))
 BARCODE_RETRY_ON_UNREADABLE = (
     os.getenv("BARCODE_RETRY_ON_UNREADABLE", "false").strip().lower() == "true"
 )

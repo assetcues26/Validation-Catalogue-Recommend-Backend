@@ -39,7 +39,8 @@ def use_gemini() -> bool:
 
 
 def gemini_call_timeout_sec() -> float:
-    return _float("GEMINI_CALL_TIMEOUT_SEC", 30.0)
+    val = _float("GEMINI_CALL_TIMEOUT_SEC", 10.0)
+    return max(val, 10.0) if val > 0 else 0.0
 
 
 def gemini_max_output_tokens() -> int:
@@ -50,21 +51,32 @@ def gemini_default_output_tokens() -> int:
     return _int("GEMINI_DEFAULT_OUTPUT_TOKENS", 500)
 
 
+def gemini_thinking_level() -> str:
+    """Optional ThinkingLevel name (MINIMAL, LOW, MEDIUM, HIGH). Defaults to MINIMAL; set DEFAULT/OFF to keep SDK default."""
+    raw = os.getenv("GEMINI_THINKING_LEVEL", "MINIMAL").strip().upper()
+    return "" if raw in ("DEFAULT", "NONE", "OFF", "0", "FALSE") else raw
+
+
+def gemini_media_resolution() -> str:
+    """Optional MediaResolution short name (LOW, MEDIUM, HIGH). Empty keeps SDK default."""
+    return os.getenv("GEMINI_MEDIA_RESOLUTION", "").strip().upper()
+
+
 def max_retries() -> int:
     return _int("GEMINI_MAX_RETRIES", 3)
 
 
 # --- Images ---
 def asset_image_max_edge() -> int:
-    return _int("ASSET_IMAGE_MAX_EDGE", 896)
+    return _int("ASSET_IMAGE_MAX_EDGE", 1024)
 
 
 def barcode_image_max_edge() -> int:
-    return _int("BARCODE_IMAGE_MAX_EDGE", 768)
+    return _int("BARCODE_IMAGE_MAX_EDGE", 1024)
 
 
 def image_jpeg_quality() -> int:
-    return _int("IMAGE_JPEG_QUALITY", 80)
+    return _int("IMAGE_JPEG_QUALITY", 82)
 
 
 def blank_image_gate_enabled() -> bool:
@@ -120,7 +132,7 @@ def phase1_content_route_enabled() -> bool:
     Uses phase1_unified_content_route.md + build_unified_phase1_content_route_prompt().
     When false: legacy path (see blind_view_enabled).
     """
-    return _bool("PHASE1_CONTENT_ROUTE_ENABLED", "false")
+    return _bool("PHASE1_CONTENT_ROUTE_ENABLED", "true")
 
 
 def blind_view_enabled() -> bool:
@@ -128,7 +140,7 @@ def blind_view_enabled() -> bool:
 
     Ignored when PHASE1_CONTENT_ROUTE_ENABLED=true (content-route already skips blind view).
     """
-    return _bool("BLIND_VIEW_ENABLED", "true")
+    return _bool("BLIND_VIEW_ENABLED", "false")
 
 
 # --- Condition / phase2 ---
@@ -145,11 +157,34 @@ def include_pinecone_lookup() -> bool:
     return _bool("INCLUDE_PINECONE_LOOKUP", "true")
 
 
-PINECONE_TOP_K = _int("PINECONE_TOP_K", 10)
+def pinecone_top_k() -> int:
+    """Dynamic so R&D profiles can change TOP_K without code edits (restart still required)."""
+    return _int("PINECONE_TOP_K", 10)
+
+
+# Kept for import compatibility; prefer pinecone_top_k() in new code.
+PINECONE_TOP_K = pinecone_top_k()
 PINECONE_ASSET_CLASS_SCOPE_ENABLED = _bool("PINECONE_ASSET_CLASS_SCOPE_ENABLED", "true")
 # Legacy env key retained for settings compatibility. CategoryId is optional;
 # when absent, Pinecone searches with customerid (+ optional AssetClassId) only.
 PINECONE_CATEGORY_SCOPE_ENABLED = _bool("PINECONE_CATEGORY_SCOPE_ENABLED", "true")
+
+
+def pinecone_select_skip_if_clear() -> bool:
+    """R&D / latency: skip selection LLM when top-1 score is clearly ahead.
+
+    Default off — production keeps the selection LLM. Enable only on rnd profiles.
+    """
+    return _bool("PINECONE_SELECT_SKIP_IF_CLEAR", "false")
+
+
+def pinecone_select_clear_min_score() -> float:
+    return _float("PINECONE_SELECT_CLEAR_MIN_SCORE", 0.62)
+
+
+def pinecone_select_clear_margin() -> float:
+    """Minimum score gap between rank-1 and rank-2 to treat top-1 as unambiguous."""
+    return _float("PINECONE_SELECT_CLEAR_MARGIN", 0.03)
 
 
 def embedding_model_name() -> str:

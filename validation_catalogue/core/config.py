@@ -47,3 +47,29 @@ def should_run_cost_stage(*, user_cost: float | None) -> bool:
     if user_cost is None and include_cost_recommend_when_no_cost():
         return True
     return False
+
+
+def speculative_wave2_enabled() -> bool:
+    """Start Cost + Catalogue + Tag alongside Name match in Wave 2; post-filter to N/A if Name != Y."""
+    return _bool("SPECULATIVE_WAVE2_ENABLED", "true")
+
+
+def speculative_pinecone_wave1_enabled() -> bool:
+    """Pre-query Pinecone during Wave 1 from user AssetName/Description when present."""
+    return _bool("SPECULATIVE_PINECONE_WAVE1_ENABLED", "false")
+
+
+def wave1_name_match_enabled() -> bool:
+    """Run Name/Description vision LLM in Wave 1 alongside Phase 1, then settle against Phase 1."""
+    return _bool("WAVE1_NAME_MATCH_ENABLED", "true")
+
+
+def gemini_explicit_cache_enabled() -> bool:
+    """Pre-create Gemini Explicit CachedContent for hoisted static prompt prefixes."""
+    return _bool("GEMINI_EXPLICIT_CACHE_ENABLED", "true")
+
+
+def phase1_stream_early_wave2_enabled() -> bool:
+    """Stream Phase 1 JSON and trigger Wave-2 Cost + Catalogue as soon as identity keys arrive."""
+    return _bool("PHASE1_STREAM_EARLY_WAVE2_ENABLED", "true")
+

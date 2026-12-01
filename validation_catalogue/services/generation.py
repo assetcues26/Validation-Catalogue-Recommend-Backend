@@ -9,12 +9,16 @@ later stages; ``run_generation_phase`` remains a wait-for-both wrapper.
 
 from __future__ import annotations
 
+import json
+import re
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 from additional_asset.core import config
+from validation_catalogue.core import config as vcr_config
 from additional_asset.prompts.builders import (
     build_unified_phase1_content_route_prompt,
     build_unified_phase1_prompt,
@@ -58,6 +62,28 @@ class GenerationResult:
     error: str | None = None
 
 
+_EARLY_IDENTITY_PATTERNS: dict[str, re.Pattern[str]] = {
+    "imageAnalysis": re.compile(r'"imageAnalysis"\s*:\s*(null(?=\s*[,}])|"(?:[^"\\]|\\.)*")'),
+    "detectedAsset": re.compile(r'"detectedAsset"\s*:\s*(null(?=\s*[,}])|"(?:[^"\\]|\\.)*")'),
+    "detected_description": re.compile(
+        r'"detected_description"\s*:\s*(null(?=\s*[,}])|"(?:[^"\\]|\\.)*")'
+    ),
+}
+
+
+def _extract_early_identity(partial_json: str) -> dict[str, Any] | None:
+    out: dict[str, Any] = {}
+    for key, rx in _EARLY_IDENTITY_PATTERNS.items():
+        m = rx.search(partial_json)
+        if not m:
+            return None
+        try:
+            out[key] = json.loads(m.group(1))
+        except Exception:
+            return None
+    return out
+
+
 @dataclass
 class GenerationContext:
     """Stage A setup with zxing / Phase 1 already submitted (not yet joined)."""
@@ -66,8 +92,10 @@ class GenerationContext:
     error: str | None = None
     asset_b64: str = ""
     barcode_b64: str = ""
-    asset_orig_b64: str = ""
-    barcode_orig_b64: str = ""
+    _asset_orig_b64: str = ""
+    _barcode_orig_b64: str = ""
+    asset_orig_bytes: bytes = b""
+    barcode_orig_bytes: bytes = b""
     vision_model: Any = None
     text_model: Any = None
     content_route: bool = False
@@ -75,8 +103,32 @@ class GenerationContext:
     executor: ThreadPoolExecutor | None = None
     fut_zxing: Future | None = None
     fut_phase1: Future | None = None
+    fut_phase1_early: Future | None = None
     phase1: dict[str, Any] = field(default_factory=dict)
     decoded: list[dict[str, Any]] = field(default_factory=list)
+    _b64_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @property
+    def asset_orig_b64(self) -> str:
+        if self._asset_orig_b64:
+            return self._asset_orig_b64
+        if not self.asset_orig_bytes:
+            return ""
+        with self._b64_lock:
+            if not self._asset_orig_b64:
+                self._asset_orig_b64 = bytes_to_b64(self.asset_orig_bytes)
+            return self._asset_orig_b64
+
+    @property
+    def barcode_orig_b64(self) -> str:
+        if self._barcode_orig_b64:
+            return self._barcode_orig_b64
+        if not self.barcode_orig_bytes:
+            return ""
+        with self._b64_lock:
+            if not self._barcode_orig_b64:
+                self._barcode_orig_b64 = bytes_to_b64(self.barcode_orig_bytes)
+            return self._barcode_orig_b64
 
     def shutdown(self, *, wait: bool = True) -> None:
         if self.executor is not None:
@@ -107,20 +159,25 @@ def begin_generation_phase(
 
     t0 = time.perf_counter()
     try:
-        asset_jpeg, asset_meta = prepare_image_bytes(
-            asset_image_bytes,
-            config.asset_image_max_edge(),
-            config.image_jpeg_quality(),
-            request_id,
-            "asset",
-        )
-        barcode_jpeg, barcode_meta = prepare_image_bytes(
-            barcode_image_bytes,
-            config.barcode_image_max_edge(),
-            config.image_jpeg_quality(),
-            request_id,
-            "barcode",
-        )
+        with ThreadPoolExecutor(max_workers=2) as prep_pool:
+            fut_a = prep_pool.submit(
+                prepare_image_bytes,
+                asset_image_bytes,
+                config.asset_image_max_edge(),
+                config.image_jpeg_quality(),
+                request_id,
+                "asset",
+            )
+            fut_b = prep_pool.submit(
+                prepare_image_bytes,
+                barcode_image_bytes,
+                config.barcode_image_max_edge(),
+                config.image_jpeg_quality(),
+                request_id,
+                "barcode",
+            )
+            asset_jpeg, asset_meta = fut_a.result()
+            barcode_jpeg, barcode_meta = fut_b.result()
     except Exception as exc:
         logger.step("preprocess", error=str(exc))
         return GenerationContext(ok=False, error=f"IMAGE_PREPROCESS_FAILED: {exc}")
@@ -131,10 +188,10 @@ def begin_generation_phase(
 
     asset_b64 = bytes_to_b64(asset_jpeg)
     barcode_b64 = bytes_to_b64(barcode_jpeg)
-    asset_orig_b64 = bytes_to_b64(asset_image_bytes)
-    barcode_orig_b64 = bytes_to_b64(barcode_image_bytes)
 
     content_route = config.phase1_content_route_enabled()
+    stream_early = vcr_config.phase1_stream_early_wave2_enabled()
+    fut_phase1_early: Future | None = Future() if stream_early else None
     usage = get_request_usage()
 
     if content_route:
@@ -158,28 +215,47 @@ def begin_generation_phase(
 
         def _zxing() -> tuple[list[dict[str, Any]], float]:
             t_z = time.perf_counter()
-            codes = order_decoded_prefer_tag_like(
-                decode_codes_from_image(
-                    barcode_orig_b64,
+            raw_codes = decode_codes_from_image(
+                barcode_image_bytes,
+                user_tagnumber=None,
+                request_id=request_id,
+                label="barcode",
+            )
+            if not raw_codes:
+                raw_codes = decode_codes_from_image(
+                    asset_image_bytes,
                     user_tagnumber=None,
                     request_id=request_id,
-                    label="barcode",
+                    label="asset_slot_backup",
                 )
-            )
+            codes = order_decoded_prefer_tag_like(raw_codes)
             return codes, round((time.perf_counter() - t_z) * 1000, 2)
 
         def _phase1() -> tuple[dict[str, Any], float]:
             bind_request_usage(usage)
             t_p = time.perf_counter()
-            result = call_llm_with_retry(
-                model,
-                prompt,
-                images=images,
-                max_tokens=compute_unified_max_tokens(),
-                response_mime_type="application/json",
-                usage_label="unified_phase1",
-            )
-            return result, round((time.perf_counter() - t_p) * 1000, 2)
+
+            def _on_stream(partial: str) -> None:
+                if fut_phase1_early is not None and not fut_phase1_early.done():
+                    early = _extract_early_identity(partial)
+                    if early is not None:
+                        early["_early_ms"] = round((time.perf_counter() - t_p) * 1000, 2)
+                        fut_phase1_early.set_result(early)
+
+            try:
+                result = call_llm_with_retry(
+                    model,
+                    prompt,
+                    images=images,
+                    max_tokens=compute_unified_max_tokens(),
+                    response_mime_type="application/json",
+                    usage_label="unified_phase1",
+                    on_stream_text=_on_stream if stream_early else None,
+                )
+                return result, round((time.perf_counter() - t_p) * 1000, 2)
+            finally:
+                if fut_phase1_early is not None and not fut_phase1_early.done():
+                    fut_phase1_early.set_result({})
 
     else:
         views: dict[str, str] = {}
@@ -215,10 +291,10 @@ def begin_generation_phase(
             )
 
         slot_b64 = {"asset": asset_b64, "barcode": barcode_b64}
-        slot_orig = {"asset": asset_orig_b64, "barcode": barcode_orig_b64}
+        slot_orig = {"asset": asset_image_bytes, "barcode": barcode_image_bytes}
         routed_asset_b64 = slot_b64.get(asset_slot) or asset_b64
         routed_tag_b64 = slot_b64.get(tag_slot) or barcode_b64
-        routed_tag_orig = slot_orig.get(tag_slot) or barcode_orig_b64
+        routed_tag_orig = slot_orig.get(tag_slot) or barcode_image_bytes
         routed_asset_meta = asset_meta if asset_slot == "asset" else barcode_meta
         if routed_asset_meta.get("unusable"):
             logger.step("pixel_gate", asset_unusable=routed_asset_meta.get("unusable"))
@@ -250,7 +326,7 @@ def begin_generation_phase(
             {"mime_type": "image/jpeg", "data": routed_asset_b64},
             {"mime_type": "image/jpeg", "data": routed_tag_b64},
         ]
-        asset_slot_orig = slot_orig.get(asset_slot) or asset_orig_b64
+        asset_slot_orig = slot_orig.get(asset_slot) or asset_image_bytes
 
         def _zxing() -> tuple[list[dict[str, Any]], float]:
             t_z = time.perf_counter()
@@ -269,15 +345,19 @@ def begin_generation_phase(
         def _phase1() -> tuple[dict[str, Any], float]:
             bind_request_usage(usage)
             t_p = time.perf_counter()
-            result = call_llm_with_retry(
-                model,
-                prompt,
-                images=images,
-                max_tokens=compute_unified_max_tokens(),
-                response_mime_type="application/json",
-                usage_label="unified_phase1",
-            )
-            return result, round((time.perf_counter() - t_p) * 1000, 2)
+            try:
+                result = call_llm_with_retry(
+                    model,
+                    prompt,
+                    images=images,
+                    max_tokens=compute_unified_max_tokens(),
+                    response_mime_type="application/json",
+                    usage_label="unified_phase1",
+                )
+                return result, round((time.perf_counter() - t_p) * 1000, 2)
+            finally:
+                if fut_phase1_early is not None and not fut_phase1_early.done():
+                    fut_phase1_early.set_result({})
 
     executor = ThreadPoolExecutor(max_workers=2)
     fut_zxing = executor.submit(_zxing)
@@ -293,8 +373,8 @@ def begin_generation_phase(
         ok=True,
         asset_b64=asset_b64,
         barcode_b64=barcode_b64,
-        asset_orig_b64=asset_orig_b64,
-        barcode_orig_b64=barcode_orig_b64,
+        asset_orig_bytes=asset_image_bytes,
+        barcode_orig_bytes=barcode_image_bytes,
         vision_model=vision_model,
         text_model=text_model,
         content_route=content_route,
@@ -302,6 +382,7 @@ def begin_generation_phase(
         executor=executor,
         fut_zxing=fut_zxing,
         fut_phase1=fut_phase1,
+        fut_phase1_early=fut_phase1_early,
     )
 
 

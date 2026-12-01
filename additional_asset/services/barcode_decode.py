@@ -137,7 +137,18 @@ def _read_symbols(image, request_id: str = "", label: str = "barcode"):
     if _has_trusted(plain) or not barcode_enhance_enabled():
         return plain
 
-    for index, (variant, kwargs) in enumerate(_enhanced_variants(image), start=1):
+    enhance_img = image
+    try:
+        max_enh_edge = int(os.getenv("BARCODE_MAX_ENHANCE_EDGE", "1024").strip() or "1024")
+    except ValueError:
+        max_enh_edge = 1024
+    if max_enh_edge > 0 and max(image.size) > max_enh_edge:
+        from PIL import Image
+
+        enhance_img = image.copy()
+        enhance_img.thumbnail((max_enh_edge, max_enh_edge), Image.BILINEAR)
+
+    for index, (variant, kwargs) in enumerate(_enhanced_variants(enhance_img), start=1):
         try:
             results = _zxing.read_barcodes(variant, **kwargs)
         except Exception as e:  # a variant must never break the decode path
@@ -184,7 +195,7 @@ def _classify(text: str, user_tagnumber) -> str:
 
 
 def decode_codes_from_image(
-    b64_string: str | None,
+    b64_string: str | bytes | bytearray | None,
     user_tagnumber=None,
     request_id: str = "",
     label: str = "barcode",
@@ -198,7 +209,7 @@ def decode_codes_from_image(
         return []
 
     try:
-        raw = base64.b64decode(b64_string)
+        raw = bytes(b64_string) if isinstance(b64_string, (bytes, bytearray)) else base64.b64decode(b64_string)
         with io.BytesIO(raw) as buffer:
             from PIL import Image
 

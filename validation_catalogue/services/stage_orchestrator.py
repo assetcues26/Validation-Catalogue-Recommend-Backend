@@ -20,6 +20,7 @@ from datetime import date
 from typing import Any
 
 from additional_asset.core import config
+from additional_asset.services.pinecone_service import query_pinecone_masterdata
 from additional_asset.utils.logging_utils import StepLogger
 from additional_asset.utils.token_usage import (
     bind_request_usage as bind_aa_usage,
@@ -29,6 +30,7 @@ from asset_validator.utils.token_usage import (
     bind_request_usage as bind_val_usage,
     get_request_usage as get_val_usage,
 )
+from validation_catalogue.core import config as vcr_config
 from validation_catalogue.services.catalogue import run_catalogue_phase
 from validation_catalogue.services.cost_check import (
     finalize_cost_after_catalogue,
@@ -45,6 +47,7 @@ from validation_catalogue.services.matching import (
     find_clear_decode_tag_match,
     run_name_description_match,
     run_tag_match,
+    run_wave1_name_llm,
 )
 
 
@@ -108,6 +111,17 @@ class _TimingsProxy:
 
 
 _SKIPPED_NA = "N/A"
+
+
+def _merge_spec_delta(
+    dst: dict[str, Any],
+    snap: dict[str, Any],
+    spec: dict[str, Any],
+) -> None:
+    """Copy only keys added or modified in `spec` relative to `snap`."""
+    for k, v in spec.items():
+        if k not in snap or snap[k] != v:
+            dst[k] = v
 
 
 def _name_match_passed(response: dict[str, Any]) -> bool:
@@ -258,8 +272,83 @@ def run_overlapped_stages(
         response.setdefault("manual_review", False)
         response.setdefault("manual_review_reasons", [])
 
-    # name + tag + catalogue + cost may all run concurrently after Phase 1.
-    worker = ThreadPoolExecutor(max_workers=5)
+    # name + tag + catalogue + cost (+ optional wave-1 name/pinecone) may all run concurrently.
+    worker = ThreadPoolExecutor(max_workers=6)
+    wave1_name = bool(run_name and vcr_config.wave1_name_match_enabled())
+    spec_wave2 = bool(run_name and vcr_config.speculative_wave2_enabled())
+    spec_wave1_pc = bool(
+        (spec_wave2 or wave1_name)
+        and vcr_config.speculative_pinecone_wave1_enabled()
+        and config.include_pinecone_lookup()
+        and (user_name or user_desc)
+    )
+    abandon_speculative = False
+    wave1_name_future: Future | None = None
+    if wave1_name:
+        def _wave1_name_work() -> Any:
+            bind_val_usage(val_usage)
+            bind_aa_usage(aa_usage)
+            return run_wave1_name_llm(
+                user_asset_name=user_name,
+                user_description=user_desc,
+                user_tag_number=user_tag,
+                asset_b64=ctx.asset_b64,
+                barcode_b64=ctx.barcode_b64,
+                asset_orig_b64=ctx.asset_orig_b64,
+                barcode_orig_b64=ctx.barcode_orig_b64,
+                customerid=customerid,
+                categoryid=categoryid,
+                assetclassid=assetclassid,
+                request_id=request_id,
+            )
+
+        wave1_name_future = worker.submit(_wave1_name_work)
+
+    pre_pinecone_future: Future | None = None
+    if spec_wave1_pc:
+        user_pre_text = " ".join(p for p in (user_name, user_desc) if p).strip()
+
+        def _pre_pc_work() -> tuple[list[dict[str, Any]], float, float, str]:
+            bind_aa_usage(aa_usage)
+            cands, em_ms, q_ms = query_pinecone_masterdata(
+                user_pre_text,
+                customerid,
+                categoryid,
+                asset_class_id=assetclassid,
+                request_id=request_id,
+            )
+            return cands, em_ms, q_ms, user_pre_text
+
+        pre_pinecone_future = worker.submit(_pre_pc_work)
+
+    spec_snap: dict[str, Any] = {}
+    spec_cat_resp: dict[str, Any] | None = None
+    spec_cat_timings: dict[str, float] = {}
+    spec_cat_finished = False
+    spec_cost_resp: dict[str, Any] | None = None
+    spec_cost_timings: dict[str, float] = {}
+    spec_cost_finished = False
+    spec_tag_snap: dict[str, Any] = {}
+    spec_tag_resp: dict[str, Any] | None = None
+    spec_tag_timings: dict[str, float] = {}
+    spec_tag_finished = False
+    spec_early_tag = False
+    early_identity_done = ctx.fut_phase1_early is None
+
+    def _is_known_wave1_fail() -> bool:
+        if wave1_name_future is not None and wave1_name_future.done():
+            try:
+                w1_res = wave1_name_future.result()
+                w1_raw = (
+                    str((getattr(w1_res, "llm_output", None) or {}).get("namedescriptionmatch") or "")
+                    .strip()
+                    .upper()
+                )
+                if w1_raw == "N":
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _log_matching_start() -> None:
         nonlocal matching_logged
@@ -271,6 +360,7 @@ def run_overlapped_stages(
             run_name=run_name,
             run_tag=run_tag,
             overlapped=True,
+            speculative_wave2=spec_wave2 or None,
         )
 
     def _start_name() -> Future:
@@ -279,6 +369,12 @@ def run_overlapped_stages(
         def _work() -> None:
             bind_val_usage(val_usage)
             bind_aa_usage(aa_usage)
+            pre_res = None
+            if wave1_name_future is not None:
+                try:
+                    pre_res = wave1_name_future.result()
+                except Exception:
+                    pre_res = None
             run_name_description_match(
                 response=response,
                 phase1=phase1,
@@ -294,20 +390,27 @@ def run_overlapped_stages(
                 request_id=request_id,
                 logger=clog,
                 timings=tview,
+                precomputed_name_result=pre_res,
             )
 
         return worker.submit(_work)
 
-    def _start_full_tag() -> Future:
+    def _start_full_tag(
+        *,
+        target_resp: dict[str, Any] | None = None,
+        target_timings: Any = None,
+    ) -> Future:
         nonlocal tag_started
         tag_started = True
         _log_matching_start()
+        resp_dst = response if target_resp is None else target_resp
+        tim_dst = tview if target_timings is None else target_timings
 
         def _work() -> None:
             bind_val_usage(val_usage)
             bind_aa_usage(aa_usage)
             run_tag_match(
-                response=response,
+                response=resp_dst,
                 phase1=phase1,
                 decoded=decoded,
                 user_tag_number=user_tag,
@@ -317,26 +420,41 @@ def run_overlapped_stages(
                 barcode_orig_b64=ctx.barcode_orig_b64,
                 request_id=request_id,
                 logger=clog,
-                timings=tview,
+                timings=tim_dst,
             )
 
         return worker.submit(_work)
 
-    def _start_catalogue() -> Future:
+    def _start_catalogue(
+        *,
+        target_resp: dict[str, Any] | None = None,
+        target_timings: Any = None,
+        assume_name_pass: bool = False,
+    ) -> Future:
         nonlocal catalogue_started
         catalogue_started = True
+        resp_dst = response if target_resp is None else target_resp
+        tim_dst = tview if target_timings is None else target_timings
         clog.step(
             "stage_c_catalogue_start",
-            namedescriptionmatch=response.get("namedescriptionmatch"),
-            use_user_identity=str(response.get("namedescriptionmatch") or "").upper() == "Y",
+            namedescriptionmatch=resp_dst.get("namedescriptionmatch"),
+            use_user_identity=assume_name_pass
+            or str(resp_dst.get("namedescriptionmatch") or "").upper() == "Y",
             overlapped=True,
+            speculative=assume_name_pass or None,
         )
 
         def _work() -> None:
             bind_aa_usage(aa_usage)
             bind_val_usage(val_usage)
+            pre_q = None
+            if pre_pinecone_future is not None:
+                try:
+                    pre_q = pre_pinecone_future.result()
+                except Exception:
+                    pre_q = None
             run_catalogue_phase(
-                response=response,
+                response=resp_dst,
                 customerid=customerid,
                 categoryid=categoryid,
                 assetclassid=assetclassid,
@@ -346,17 +464,27 @@ def run_overlapped_stages(
                 vision_model=ctx.vision_model,
                 request_id=request_id,
                 logger=clog,
-                timings=tview,
+                timings=tim_dst,
+                assume_name_pass=assume_name_pass,
+                pre_queried=pre_q,
             )
 
         return worker.submit(_work)
 
-    def _start_cost() -> Future:
+    def _start_cost(
+        *,
+        target_resp: dict[str, Any] | None = None,
+        target_timings: Any = None,
+        speculative: bool = False,
+    ) -> Future:
         nonlocal cost_started
         cost_started = True
+        resp_dst = response if target_resp is None else target_resp
+        tim_dst = tview if target_timings is None else target_timings
         clog.step(
             "stage_d_cost_start",
             overlapped=True,
+            speculative=speculative or None,
             has_cost=user_cost is not None,
             has_acquisition_date=acquisition_date is not None,
         )
@@ -365,7 +493,7 @@ def run_overlapped_stages(
             bind_val_usage(val_usage)
             bind_aa_usage(aa_usage)
             run_cost_llm_phase(
-                response=response,
+                response=resp_dst,
                 asset_b64=ctx.asset_b64,
                 barcode_b64=ctx.barcode_b64,
                 user_asset_name=user_name,
@@ -376,7 +504,7 @@ def run_overlapped_stages(
                 customerid=customerid,
                 request_id=request_id,
                 logger=clog,
-                timings=tview,
+                timings=tim_dst,
             )
 
         return worker.submit(_work)
@@ -391,6 +519,65 @@ def run_overlapped_stages(
         """When name was requested, downstream waits until name finishes and must be Y."""
         return bool(run_name) and (not name_done or not _name_match_passed(response))
 
+    def _commit_spec_cat() -> None:
+        nonlocal catalogue_done
+        if catalogue_done:
+            return
+        if spec_cat_resp is not None:
+            _merge_spec_delta(response, spec_snap, spec_cat_resp)
+            for k, v in spec_cat_timings.items():
+                tview[k] = v
+        catalogue_done = True
+        clog.step(
+            "stage_c_catalogue_end",
+            pinecone_mode=response.get("pinecone_mode"),
+            categoryname=response.get("categoryname"),
+            subcategoryname=response.get("subcategoryname"),
+            makemodel=response.get("makemodel"),
+            model=response.get("model"),
+            modelid=response.get("modelid"),
+            recommendedcategory=response.get("recommendedcategory"),
+            recommendedsubcategory=response.get("recommendedsubcategory"),
+            recommendedmakemodel=response.get("recommendedmakemodel"),
+            recommendedmodel=response.get("recommendedmodel"),
+        )
+
+    def _commit_spec_cost() -> None:
+        nonlocal cost_done
+        if cost_done:
+            return
+        if spec_cost_resp is not None:
+            _merge_spec_delta(response, spec_snap, spec_cost_resp)
+            for k, v in spec_cost_timings.items():
+                tview[k] = v
+        cost_done = True
+        clog.step(
+            "stage_d_cost_llm_done",
+            cost_check=response.get("cost_check"),
+            cost_range=response.get("cost_range"),
+            predicted_cost=response.get("predicted_cost"),
+        )
+
+    def _commit_spec_tag() -> None:
+        nonlocal tag_done, early_tag
+        if tag_done:
+            return
+        if spec_tag_resp is not None:
+            _merge_spec_delta(response, spec_tag_snap or spec_snap, spec_tag_resp)
+            for k, v in spec_tag_timings.items():
+                tview[k] = v
+        if spec_early_tag:
+            early_tag = True
+            _maybe_fill_secondary()
+        tag_done = True
+        clog.step(
+            "stage_b_tag_done",
+            detectedtagnumbermatch=response.get("detectedtagnumbermatch"),
+            detectedtagnumbermatchpercent=response.get(
+                "detectedtagnumbermatchpercent"
+            ),
+        )
+
     def _maybe_start_tag_after_both() -> None:
         nonlocal tag_future
         if not run_tag or tag_started or early_tag or tag_done:
@@ -400,37 +587,63 @@ def run_overlapped_stages(
         if phase1_done and (zxing_done or zxing_timed_out):
             tag_future = _start_full_tag()
 
-    def _try_early_or_full_tag() -> None:
-        """Apply clear-decode early tag or start full tag once name gate allows."""
-        nonlocal early_tag, tag_done, tag_started, tag_future
+    def _try_early_or_full_tag(*, speculative: bool = False) -> None:
+        """Apply clear-decode early tag or start full tag once name gate (or spec Wave 2) allows."""
+        nonlocal early_tag, tag_done, tag_started, tag_future, spec_early_tag, spec_tag_finished
         if not run_tag or tag_started or early_tag or tag_done:
             return
-        if _name_gate_blocks_downstream():
+        if not speculative and _name_gate_blocks_downstream():
             return
         if not (zxing_done or zxing_timed_out):
             return
         matched = find_clear_decode_tag_match(decoded, user_tag, request_id) if decoded else None
         if matched:
             _log_matching_start()
-            apply_early_decode_tag_match(
-                response=response,
-                decoded=decoded,
-                user_tag_number=user_tag,
-                matched_value=matched,
-                request_id=request_id,
-                logger=clog,
-                timings=tview,
-            )
-            early_tag = True
-            tag_done = True
-            tag_started = True
-            _maybe_fill_secondary()
+            if speculative and spec_tag_resp is not None:
+                apply_early_decode_tag_match(
+                    response=spec_tag_resp,
+                    decoded=decoded,
+                    user_tag_number=user_tag,
+                    matched_value=matched,
+                    request_id=request_id,
+                    logger=clog,
+                    timings=spec_tag_timings,
+                )
+                spec_early_tag = True
+                spec_tag_finished = True
+                tag_started = True
+            else:
+                apply_early_decode_tag_match(
+                    response=response,
+                    decoded=decoded,
+                    user_tag_number=user_tag,
+                    matched_value=matched,
+                    request_id=request_id,
+                    logger=clog,
+                    timings=tview,
+                )
+                early_tag = True
+                tag_done = True
+                tag_started = True
+                _maybe_fill_secondary()
         elif phase1_done:
-            tag_future = _start_full_tag()
+            if speculative and spec_tag_resp is not None:
+                tag_future = _start_full_tag(
+                    target_resp=spec_tag_resp,
+                    target_timings=spec_tag_timings,
+                )
+            else:
+                tag_future = _start_full_tag()
 
     def _start_downstream_after_name_pass() -> None:
-        """Name matched Y — unlock tag / cost / Pinecone (same work as pre-gate overlap)."""
+        """Name matched Y — commit any finished speculative work or start remaining work."""
         nonlocal catalogue_future, cost_future
+        if spec_cat_finished:
+            _commit_spec_cat()
+        if spec_cost_finished:
+            _commit_spec_cost()
+        if spec_tag_finished:
+            _commit_spec_tag()
         _try_early_or_full_tag()
         if run_cost and cost_future is None and not cost_started and phase1_done:
             cost_future = _start_cost()
@@ -445,12 +658,43 @@ def run_overlapped_stages(
         tag_done = True
         tag_started = True
         cost_done = True
-        # cost_started stays False so finalize_cost_after_catalogue skips LLM policy.
+        cost_started = False  # finalize_cost_after_catalogue must skip LLM policy on Name != Y
         catalogue_done = True
         catalogue_started = True
 
+    def _on_early_identity(early_fields: dict[str, Any]) -> None:
+        nonlocal catalogue_future, cost_future, spec_snap, spec_cat_resp, spec_cost_resp
+        if phase1_done or not early_fields or "detectedAsset" not in early_fields:
+            return
+        early_ms = early_fields.get("_early_ms")
+        if early_ms is not None:
+            tview["phase1_early_identity"] = float(early_ms)
+        if run_name:
+            if not spec_wave2 or _is_known_wave1_fail():
+                return
+            if not spec_snap:
+                spec_snap = dict(response)
+                for k in ("imageAnalysis", "detectedAsset", "detected_description"):
+                    if k in early_fields:
+                        spec_snap[k] = early_fields[k]
+                spec_cat_resp = dict(spec_snap)
+                spec_cost_resp = dict(spec_snap)
+            if run_cost and cost_future is None and not cost_started:
+                cost_future = _start_cost(
+                    target_resp=spec_cost_resp,
+                    target_timings=spec_cost_timings,
+                    speculative=True,
+                )
+            if not catalogue_started:
+                catalogue_future = _start_catalogue(
+                    target_resp=spec_cat_resp,
+                    target_timings=spec_cat_timings,
+                    assume_name_pass=True,
+                )
+
     def _on_phase1(p1: dict[str, Any], p1_ms: float) -> None:
         nonlocal phase1, phase1_done, phase1_error, name_future, catalogue_future, cost_future
+        nonlocal spec_snap, spec_cat_resp, spec_cost_resp, spec_tag_snap, spec_tag_resp, abandon_speculative
         phase1 = p1 or {}
         phase1_done = True
         phase1_error = apply_phase1_to_response(
@@ -464,11 +708,34 @@ def run_overlapped_stages(
             preserve_tag_verdict=early_tag,
         )
         if phase1_error:
+            abandon_speculative = True
             return
         _maybe_fill_secondary()
         if run_name and name_future is None:
-            # Name runs first; tag/cost/catalogue wait for the name-fail gate.
             name_future = _start_name()
+            known_wave1_fail = _is_known_wave1_fail()
+            if spec_wave2 and not known_wave1_fail:
+                if not spec_snap:
+                    spec_snap = dict(response)
+                if spec_cat_resp is None:
+                    spec_cat_resp = dict(spec_snap)
+                if spec_cost_resp is None:
+                    spec_cost_resp = dict(spec_snap)
+                spec_tag_snap = dict(response)
+                spec_tag_resp = dict(spec_tag_snap)
+                _try_early_or_full_tag(speculative=True)
+                if run_cost and cost_future is None and not cost_started:
+                    cost_future = _start_cost(
+                        target_resp=spec_cost_resp,
+                        target_timings=spec_cost_timings,
+                        speculative=True,
+                    )
+                if not catalogue_started:
+                    catalogue_future = _start_catalogue(
+                        target_resp=spec_cat_resp,
+                        target_timings=spec_cat_timings,
+                        assume_name_pass=True,
+                    )
             return
         # No name match requested → existing overlap (tag / cost / catalogue).
         _maybe_start_tag_after_both()
@@ -492,8 +759,11 @@ def run_overlapped_stages(
             timed_out=timed_out,
         )
         if run_tag:
-            # When name was requested, wait until name Y before early/full tag.
-            _try_early_or_full_tag()
+            if spec_wave2 and not name_done and phase1_done and not phase1_error:
+                _try_early_or_full_tag(speculative=True)
+            else:
+                # When name was requested, wait until name Y before early/full tag.
+                _try_early_or_full_tag()
         elif phase1_done:
             from additional_asset.services.tag_merge import merge_tag_fields
 
@@ -502,17 +772,19 @@ def run_overlapped_stages(
     try:
         while True:
             wait_set: set[Future] = set()
+            if not early_identity_done and not phase1_done and ctx.fut_phase1_early is not None:
+                wait_set.add(ctx.fut_phase1_early)
             if not phase1_done and ctx.fut_phase1 is not None:
                 wait_set.add(ctx.fut_phase1)
             if not zxing_done and not zxing_timed_out and ctx.fut_zxing is not None:
                 wait_set.add(ctx.fut_zxing)
             if name_future is not None and not name_done:
                 wait_set.add(name_future)
-            if tag_future is not None and not tag_done:
+            if tag_future is not None and not tag_done and not spec_tag_finished:
                 wait_set.add(tag_future)
-            if catalogue_future is not None and not catalogue_done:
+            if catalogue_future is not None and not catalogue_done and not spec_cat_finished:
                 wait_set.add(catalogue_future)
-            if cost_future is not None and not cost_done:
+            if cost_future is not None and not cost_done and not spec_cost_finished:
                 wait_set.add(cost_future)
 
             # Done when Phase 1 ok, matching finished, catalogue + cost finished.
@@ -605,7 +877,13 @@ def run_overlapped_stages(
                 and catalogue_done
                 and cost_done
             ):
-                timeout = max(0.0, zxing_deadline - time.perf_counter())
+                if not run_tag and (
+                    vcr_config.speculative_wave2_enabled()
+                    or vcr_config.wave1_name_match_enabled()
+                ):
+                    timeout = 0.05
+                else:
+                    timeout = max(0.0, zxing_deadline - time.perf_counter())
 
             done, _pending = wait(wait_set, timeout=timeout, return_when=FIRST_COMPLETED)
 
@@ -626,7 +904,14 @@ def run_overlapped_stages(
                 continue
 
             for fut in done:
-                if fut is ctx.fut_phase1 and not phase1_done:
+                if fut is ctx.fut_phase1_early and not early_identity_done:
+                    early_identity_done = True
+                    try:
+                        _on_early_identity(fut.result() or {})
+                    except Exception:
+                        pass
+                elif fut is ctx.fut_phase1 and not phase1_done:
+                    early_identity_done = True
                     p1, p1_ms = fut.result()
                     _on_phase1(p1, p1_ms)
                     if phase1_error:
@@ -657,44 +942,61 @@ def run_overlapped_stages(
                     if name_ok:
                         _start_downstream_after_name_pass()
                     else:
+                        abandon_speculative = True
                         _skip_downstream_after_name_fail()
-                elif fut is tag_future and not tag_done:
+                elif fut is tag_future and not tag_done and not spec_tag_finished:
                     fut.result()
-                    tag_done = True
-                    clog.step(
-                        "stage_b_tag_done",
-                        detectedtagnumbermatch=response.get("detectedtagnumbermatch"),
-                        detectedtagnumbermatchpercent=response.get(
-                            "detectedtagnumbermatchpercent"
-                        ),
-                    )
-                elif fut is catalogue_future and not catalogue_done:
+                    if spec_wave2 and spec_tag_resp is not None:
+                        spec_tag_finished = True
+                        if name_done and _name_match_passed(response):
+                            _commit_spec_tag()
+                    else:
+                        tag_done = True
+                        clog.step(
+                            "stage_b_tag_done",
+                            detectedtagnumbermatch=response.get("detectedtagnumbermatch"),
+                            detectedtagnumbermatchpercent=response.get(
+                                "detectedtagnumbermatchpercent"
+                            ),
+                        )
+                elif fut is catalogue_future and not catalogue_done and not spec_cat_finished:
                     fut.result()
-                    catalogue_done = True
-                    clog.step(
-                        "stage_c_catalogue_end",
-                        pinecone_mode=response.get("pinecone_mode"),
-                        categoryname=response.get("categoryname"),
-                        subcategoryname=response.get("subcategoryname"),
-                        makemodel=response.get("makemodel"),
-                        model=response.get("model"),
-                        modelid=response.get("modelid"),
-                        recommendedcategory=response.get("recommendedcategory"),
-                        recommendedsubcategory=response.get("recommendedsubcategory"),
-                        recommendedmakemodel=response.get("recommendedmakemodel"),
-                        recommendedmodel=response.get("recommendedmodel"),
-                    )
-                elif fut is cost_future and not cost_done:
+                    if spec_wave2 and spec_cat_resp is not None:
+                        spec_cat_finished = True
+                        if name_done and _name_match_passed(response):
+                            _commit_spec_cat()
+                    else:
+                        catalogue_done = True
+                        clog.step(
+                            "stage_c_catalogue_end",
+                            pinecone_mode=response.get("pinecone_mode"),
+                            categoryname=response.get("categoryname"),
+                            subcategoryname=response.get("subcategoryname"),
+                            makemodel=response.get("makemodel"),
+                            model=response.get("model"),
+                            modelid=response.get("modelid"),
+                            recommendedcategory=response.get("recommendedcategory"),
+                            recommendedsubcategory=response.get("recommendedsubcategory"),
+                            recommendedmakemodel=response.get("recommendedmakemodel"),
+                            recommendedmodel=response.get("recommendedmodel"),
+                        )
+                elif fut is cost_future and not cost_done and not spec_cost_finished:
                     fut.result()
-                    cost_done = True
-                    clog.step(
-                        "stage_d_cost_llm_done",
-                        cost_check=response.get("cost_check"),
-                        cost_range=response.get("cost_range"),
-                        predicted_cost=response.get("predicted_cost"),
-                    )
+                    if spec_wave2 and spec_cost_resp is not None:
+                        spec_cost_finished = True
+                        if name_done and _name_match_passed(response):
+                            _commit_spec_cost()
+                    else:
+                        cost_done = True
+                        clog.step(
+                            "stage_d_cost_llm_done",
+                            cost_check=response.get("cost_check"),
+                            cost_range=response.get("cost_range"),
+                            predicted_cost=response.get("predicted_cost"),
+                        )
 
             if phase1_error:
+                abandon_speculative = True
                 # Still drain zxing if possible so executor can shut down cleanly.
                 if not zxing_done and not zxing_timed_out and ctx.fut_zxing is not None:
                     try:
@@ -778,7 +1080,7 @@ def run_overlapped_stages(
 
         return True, None, ctx.text_model, ctx.vision_model
     finally:
-        worker.shutdown(wait=True)
+        worker.shutdown(wait=not abandon_speculative)
         # If ZXing was given up, do not block the request on a hung decode thread.
         abandon_zxing = bool(zxing_timed_out and not zxing_done)
         ctx.shutdown(wait=not abandon_zxing)

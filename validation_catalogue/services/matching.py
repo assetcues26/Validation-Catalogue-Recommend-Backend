@@ -256,6 +256,48 @@ def run_tag_match(
     )
 
 
+def run_wave1_name_llm(
+    *,
+    user_asset_name: str,
+    user_description: str,
+    user_tag_number: str,
+    asset_b64: str,
+    barcode_b64: str,
+    asset_orig_b64: str,
+    barcode_orig_b64: str,
+    customerid: int | None,
+    categoryid: int | None,
+    assetclassid: int | None,
+    request_id: str,
+) -> Any:
+    """Run Name/Description vision LLM directly on preprocessed photos during Wave 1."""
+    bind_val_usage(get_val_usage())
+    vision_model, _ = get_validation_models()
+    norm_desc = normalize_user_description(user_description)
+    req_body = _req_body_for_validation(
+        user_asset_name=user_asset_name,
+        user_description=norm_desc,
+        user_tag_number=user_tag_number,
+        customerid=customerid,
+        categoryid=categoryid,
+        assetclassid=assetclassid,
+        asset_orig_b64=asset_orig_b64,
+        barcode_orig_b64=barcode_orig_b64,
+    )
+    return run_name_match_phase2(
+        vision_model=vision_model,
+        asset_b64=asset_b64,
+        barcode_b64=barcode_b64,
+        user_asset_name=user_asset_name,
+        user_description=norm_desc,
+        detected_asset="",
+        image_analysis="",
+        barcode_position="",
+        request_id=request_id,
+        req_body=req_body,
+    )
+
+
 def run_name_description_match(
     *,
     response: dict[str, Any],
@@ -272,6 +314,7 @@ def run_name_description_match(
     request_id: str,
     logger: StepLogger,
     timings: dict[str, float],
+    precomputed_name_result: Any = None,
 ) -> None:
     """Full validation name Phase 1.5 + _settle_name_check + industrial escalation."""
     t0 = time.perf_counter()
@@ -307,18 +350,21 @@ def run_name_description_match(
         brand_confirm_enabled=brand_confirm is not None,
     )
 
-    name_result = run_name_match_phase2(
-        vision_model=vision_model,
-        asset_b64=asset_b64,
-        barcode_b64=barcode_b64,
-        user_asset_name=user_asset_name,
-        user_description=user_description,
-        detected_asset=str(response.get("detectedAsset") or "").strip(),
-        image_analysis=str(response.get("imageAnalysis") or "").strip(),
-        barcode_position=_barcode_position_text(response),
-        request_id=request_id,
-        req_body=req_body,
-    )
+    if precomputed_name_result is not None and not getattr(precomputed_name_result, "error", None):
+        name_result = precomputed_name_result
+    else:
+        name_result = run_name_match_phase2(
+            vision_model=vision_model,
+            asset_b64=asset_b64,
+            barcode_b64=barcode_b64,
+            user_asset_name=user_asset_name,
+            user_description=user_description,
+            detected_asset=str(response.get("detectedAsset") or "").strip(),
+            image_analysis=str(response.get("imageAnalysis") or "").strip(),
+            barcode_position=_barcode_position_text(response),
+            request_id=request_id,
+            req_body=req_body,
+        )
     timings["name_match_phase2"] = round(name_result.timing_ms or 0, 2)
 
     if name_result.error:

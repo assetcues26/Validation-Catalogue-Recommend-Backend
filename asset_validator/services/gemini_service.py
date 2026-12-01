@@ -68,7 +68,12 @@ def _ensure_configured() -> None:
         model_name = os.getenv("GEMINI_MODEL_NAME")
         if not model_name:
             raise ValueError("GEMINI_MODEL_NAME environment variable not set.")
-        _client = genai.Client(api_key=api_key)
+        try:
+            from additional_asset.services.gemini_client import get_genai_client as _get_aa_client
+
+            _client = _get_aa_client()
+        except Exception:
+            _client = genai.Client(api_key=api_key)
         _model_name = model_name
         _configured = True
 
@@ -171,6 +176,7 @@ def _build_contents(prompt: str, images=None):
 def _build_generate_config(
     max_tokens: int,
     response_mime_type: str | None,
+    has_images: bool = False,
 ) -> types.GenerateContentConfig:
     config_kwargs: dict = {
         "temperature": 0,
@@ -178,11 +184,26 @@ def _build_generate_config(
     }
     if response_mime_type == "application/json":
         config_kwargs["response_mime_type"] = "application/json"
+    thinking_lvl = os.getenv("GEMINI_THINKING_LEVEL", "MINIMAL").strip().upper()
+    if thinking_lvl in ("DEFAULT", "NONE", "OFF", "0", "FALSE"):
+        thinking_lvl = ""
+    if thinking_lvl and hasattr(types, "ThinkingConfig") and hasattr(types, "ThinkingLevel"):
+        lvl_enum = getattr(types.ThinkingLevel, thinking_lvl, None)
+        if lvl_enum is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=lvl_enum)
+    media_res = os.getenv("GEMINI_MEDIA_RESOLUTION", "").strip().upper()
+    if has_images and media_res and hasattr(types, "MediaResolution"):
+        mr_enum = getattr(types.MediaResolution, f"MEDIA_RESOLUTION_{media_res}", None) or getattr(
+            types.MediaResolution, media_res, None
+        )
+        if mr_enum is not None:
+            config_kwargs["media_resolution"] = mr_enum
     timeout_sec = effective_gemini_call_timeout_sec()
     if timeout_sec > 0:
-        config_kwargs["http_options"] = types.HttpOptions(
-            timeout=int(timeout_sec * 1000),
-        )
+        http_kw: dict = {"timeout": int(timeout_sec * 1000)}
+        if hasattr(types, "HttpRetryOptions"):
+            http_kw["retry_options"] = types.HttpRetryOptions(attempts=1)
+        config_kwargs["http_options"] = types.HttpOptions(**http_kw)
     return types.GenerateContentConfig(**config_kwargs)
 
 
@@ -226,7 +247,9 @@ def call_gemini_with_retry(
         _tm = text_model_name()
         if _tm and _tm != model_name:
             model_name = _tm
-    generation_config = _build_generate_config(max_tokens, response_mime_type)
+    generation_config = _build_generate_config(
+        max_tokens, response_mime_type, has_images=bool(images)
+    )
 
     try:
         check_api_limits()
@@ -253,12 +276,46 @@ def call_gemini_with_retry(
     while attempt < total_attempts:
         try:
             record_api_call()
-            contents = _build_contents(attempt_prompt, images)
-            response = _client.models.generate_content(
-                model=attempt_model,
-                contents=contents,
-                config=generation_config,
-            )
+            effective_cfg = generation_config
+            effective_prompt = attempt_prompt
+            split_pair = None
+            cached_name = None
+            if attempt == 0 and attempt_model == model_name:
+                try:
+                    from additional_asset.services.gemini_client import (
+                        invalidate_explicit_cache as _inv_cache,
+                        lookup_explicit_cache as _lookup_cache,
+                        split_hoisted_prompt as _split_prompt,
+                    )
+                    split_pair = _split_prompt(attempt_prompt, usage_label)
+                    cached_name = _lookup_cache(attempt_model, split_pair[0]) if split_pair else None
+                    if cached_name and split_pair:
+                        effective_prompt = split_pair[1]
+                        effective_cfg = generation_config.model_copy(
+                            update={"cached_content": cached_name}
+                        )
+                except Exception:
+                    cached_name = None
+                    split_pair = None
+
+            contents = _build_contents(effective_prompt, images)
+            try:
+                response = _client.models.generate_content(
+                    model=attempt_model,
+                    contents=contents,
+                    config=effective_cfg,
+                )
+            except Exception:
+                if cached_name and split_pair:
+                    _inv_cache(attempt_model, split_pair[0])
+                    contents = _build_contents(attempt_prompt, images)
+                    response = _client.models.generate_content(
+                        model=attempt_model,
+                        contents=contents,
+                        config=generation_config,
+                    )
+                else:
+                    raise
 
             if usage_label:
                 record_usage(
