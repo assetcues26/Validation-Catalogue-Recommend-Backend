@@ -132,22 +132,45 @@ def makemodel_is_blank(value) -> bool:
     return _norm_pinecone_value(value) in _BLANK_MAKEMODEL
 
 
+def _model_display_value(value) -> str | None:
+    """Return trimmed model text, or None when blank / NA-like."""
+    if makemodel_is_blank(value):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def candidate_for_pick(candidates: list[dict], selection: dict) -> dict | None:
     """Resolve the LLM pick to a candidate row.
 
-    - Subcategory + concrete makemodel → exact row only (no wrong-brand fallback).
+    - Subcategory + concrete makemodel (+ optional model) → exact row only
+      (no wrong-brand fallback). When recommendedmodel is set, prefer the row
+      that also matches model; otherwise keep first sub+makemodel match.
     - Subcategory + blank/null makemodel → first row with that subcategory (ids for
-      subcategory only; caller must clear makemodel fields).
+      subcategory only; caller must clear makemodel / model fields).
     """
     if not candidates or not selection:
         return None
 
     sub = _norm_pinecone_value(selection.get("recommendedsubcategory"))
     makemodel = _norm_pinecone_value(selection.get("recommendedmakemodel"))
+    model = _norm_pinecone_value(selection.get("recommendedmodel"))
     if not sub and not makemodel:
         return None
 
     if makemodel and makemodel not in _BLANK_MAKEMODEL:
+        model_blank = model in _BLANK_MAKEMODEL
+        if not model_blank:
+            for candidate in candidates:
+                if (
+                    _norm_pinecone_value(candidate.get("subcategory")) == sub
+                    and _norm_pinecone_value(
+                        candidate.get("makemodel") or candidate.get("makemodelname")
+                    )
+                    == makemodel
+                    and _norm_pinecone_value(candidate.get("model")) == model
+                ):
+                    return candidate
         for candidate in candidates:
             if (
                 _norm_pinecone_value(candidate.get("subcategory")) == sub
@@ -181,7 +204,10 @@ def ids_from_candidate(
             "subcategoryid": None,
             "makemodel": None,
             "makemodelid": None,
+            "model": None,
+            "modelid": None,
         }
+    model = _model_display_value(candidate.get("model"))
     ids = {
         "assetclassname": candidate.get("assetclass") or candidate.get("assetclassname"),
         "assetclassid": _metadata_id(candidate.get("assetclassid")),
@@ -191,8 +217,13 @@ def ids_from_candidate(
         "subcategoryid": _metadata_id(candidate.get("subcategoryid")),
         "makemodel": candidate.get("makemodel") or candidate.get("makemodelname"),
         "makemodelid": _metadata_id(candidate.get("makemodelid")),
+        "model": model,
+        # Pair with model text only — never orphan an id when model is blank.
+        "modelid": _metadata_id(candidate.get("modelid")) if model is not None else None,
     }
     if clear_makemodel:
         ids["makemodel"] = None
         ids["makemodelid"] = None
+        ids["model"] = None
+        ids["modelid"] = None
     return ids

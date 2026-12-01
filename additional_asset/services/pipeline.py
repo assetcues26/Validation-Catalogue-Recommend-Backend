@@ -72,13 +72,15 @@ def _apply_masterdata_join(
     """
     ids = ids or ids_from_candidate(None)
 
-    # Names + sub/makemodel always follow the joined row (null when no pick).
+    # Names + sub/makemodel/model always follow the joined row (null when no pick).
     response["assetclassname"] = ids.get("assetclassname")
     response["categoryname"] = ids.get("categoryname")
     response["subcategoryid"] = ids.get("subcategoryid")
     response["subcategoryname"] = ids.get("subcategoryname")
     response["makemodelid"] = ids.get("makemodelid")
     response["makemodel"] = ids.get("makemodel")
+    response["model"] = ids.get("model")
+    response["modelid"] = ids.get("modelid")
 
     # IDs: echo request when provided; otherwise take from best-fit row.
     if req.assetclassid is not None:
@@ -511,6 +513,7 @@ def _run_additional_asset_inner(
                         "recommendedcategory": selection.get("recommendedcategory"),
                         "recommendedsubcategory": selection.get("recommendedsubcategory"),
                         "recommendedmakemodel": selection.get("recommendedmakemodel"),
+                        "recommendedmodel": selection.get("recommendedmodel"),
                     },
                     joined_ids=ids,
                     pick_found=bool(pick),
@@ -544,6 +547,8 @@ def _run_additional_asset_inner(
                 "categoryname",
                 "subcategoryname",
                 "makemodel",
+                "model",
+                "modelid",
             )
         },
     )

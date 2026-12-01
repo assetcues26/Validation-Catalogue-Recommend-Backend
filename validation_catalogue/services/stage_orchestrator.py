@@ -152,6 +152,8 @@ def _apply_name_fail_skip(
     response["subcategoryname"] = None
     response["makemodelid"] = None
     response["makemodel"] = None
+    response["model"] = None
+    response["modelid"] = None
     skipped.append("pinecone")
 
     ran = dict(response.get("matching_ran") or {})
@@ -675,9 +677,12 @@ def run_overlapped_stages(
                         categoryname=response.get("categoryname"),
                         subcategoryname=response.get("subcategoryname"),
                         makemodel=response.get("makemodel"),
+                        model=response.get("model"),
+                        modelid=response.get("modelid"),
                         recommendedcategory=response.get("recommendedcategory"),
                         recommendedsubcategory=response.get("recommendedsubcategory"),
                         recommendedmakemodel=response.get("recommendedmakemodel"),
+                        recommendedmodel=response.get("recommendedmodel"),
                     )
                 elif fut is cost_future and not cost_done:
                     fut.result()

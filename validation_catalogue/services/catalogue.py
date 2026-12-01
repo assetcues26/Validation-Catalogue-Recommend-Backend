@@ -247,6 +247,7 @@ def run_catalogue_phase(
             "recommendedcategory": selection.get("recommendedcategory"),
             "recommendedsubcategory": selection.get("recommendedsubcategory"),
             "recommendedmakemodel": selection.get("recommendedmakemodel"),
+            "recommendedmodel": selection.get("recommendedmodel"),
         },
         joined_ids=ids,
         pick_found=bool(pick),
