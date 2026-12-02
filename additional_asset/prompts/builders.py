@@ -113,3 +113,26 @@ def build_pinecone_selection_prompt(
 
 def compute_unified_max_tokens() -> int:
     return min(1800, config.gemini_max_output_tokens())
+
+
+def _field_extraction_note(with_note: bool) -> str:
+    """LLM-written msg (LLM_EXTRACTION_MSG_ENABLED). Empty when off, so the prompt is unchanged."""
+    return load_prompt("field_extraction_note.md") if with_note else ""
+
+
+def build_field_extraction_prompt(*, with_note: bool = False) -> str:
+    """Separate call: serial number + employee name rules with their own JSON ending."""
+    return (
+        load_prompt("field_extraction.md")
+        + load_prompt("field_extraction_standalone_end.md")
+        + _field_extraction_note(with_note)
+    )
+
+
+def build_field_extraction_phase1_section(*, with_note: bool = False) -> str:
+    """Same rules, appended to the Phase 1 prompt when the separate call is switched off."""
+    return (
+        load_prompt("field_extraction.md")
+        + load_prompt("field_extraction_phase1_end.md")
+        + _field_extraction_note(with_note)
+    )

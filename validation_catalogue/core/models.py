@@ -131,6 +131,11 @@ RESPONSE_KEYS = (
     "predicted_cost",
     "manual_review",
     "manual_review_reasons",
+    # Serial number / employee name read from the photos (null when nothing usable).
+    # extraction_msg is shown as "msg"; kept separate from validation's internal msg.
+    "suggested_serial_no",
+    "suggested_user_name",
+    "extraction_msg",
     # Meta
     "request_id",
     "llm_provider",
@@ -233,6 +238,10 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
         "PredictedCost": internal.get("predicted_cost"),
         "ManualReview": internal.get("manual_review"),
         "ManualReviewReasons": internal.get("manual_review_reasons") or [],
+        # Serial number / employee name (read from the photos, not verified)
+        "SuggestedSerialNo": internal.get("suggested_serial_no"),
+        "SuggestedUserName": internal.get("suggested_user_name"),
+        "msg": internal.get("extraction_msg"),
         # Meta
         "request_id": internal.get("request_id"),
         "llm_provider": internal.get("llm_provider"),

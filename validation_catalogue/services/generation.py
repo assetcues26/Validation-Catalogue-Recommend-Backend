@@ -21,12 +21,19 @@ from typing import Any
 from additional_asset.core import config
 from validation_catalogue.core import config as vcr_config
 from additional_asset.prompts.builders import (
+    build_field_extraction_phase1_section,
     build_unified_phase1_content_route_prompt,
     build_unified_phase1_prompt,
     compute_unified_max_tokens,
 )
 from additional_asset.services.barcode_decode import decode_codes_from_image
 from additional_asset.services.condition_service import normalize_condition
+from additional_asset.services.field_extraction import (
+    PHASE1_EXTRA_TOKENS,
+    finalize_field_extraction,
+    reply_has_extraction_keys,
+    run_field_extraction_call,
+)
 from additional_asset.services.gemini_client import call_llm_with_retry, get_shared_models
 from additional_asset.services.image_service import bytes_to_b64, prepare_image_bytes
 from additional_asset.services.tag_merge import merge_tag_fields, order_decoded_prefer_tag_like
@@ -108,6 +115,11 @@ class GenerationContext:
     zxing_cancel: threading.Event = field(default_factory=threading.Event, repr=False)
     phase1: dict[str, Any] = field(default_factory=dict)
     decoded: list[dict[str, Any]] = field(default_factory=list)
+    # Serial number + employee name extraction (separate call when the switch is on).
+    separate_fx: bool = True
+    llm_note: bool = False
+    fx_executor: ThreadPoolExecutor | None = None
+    fut_fx: Future | None = None
     _b64_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -137,6 +149,10 @@ class GenerationContext:
         if self.executor is not None:
             self.executor.shutdown(wait=wait)
             self.executor = None
+        # Never block on the extraction call here; it is already joined on the normal path.
+        if self.fx_executor is not None:
+            self.fx_executor.shutdown(wait=False)
+            self.fx_executor = None
 
 
 def begin_generation_phase(
@@ -192,6 +208,36 @@ def begin_generation_phase(
     asset_b64 = bytes_to_b64(asset_jpeg)
     barcode_b64 = bytes_to_b64(barcode_jpeg)
 
+    # --- Serial number + employee name ---
+    # Switch off (default): the rules go into the Phase 1 prompt. Switch on: own small call with
+    # both photos, started now so it runs in parallel with everything else; joined at the end.
+    separate_fx = vcr_config.separate_field_extraction_enabled()
+    llm_note = vcr_config.llm_extraction_msg_enabled()
+    fx_executor: ThreadPoolExecutor | None = None
+    fut_fx: Future | None = None
+    if separate_fx:
+        usage_for_fx = get_request_usage()
+        fx_images = [
+            {"mime_type": "image/jpeg", "data": asset_b64},
+            {"mime_type": "image/jpeg", "data": barcode_b64},
+        ]
+
+        def _field_extraction_job() -> tuple[dict[str, Any], float]:
+            bind_request_usage(usage_for_fx)
+            return run_field_extraction_call(model, fx_images, with_note=llm_note)
+
+        fx_executor = ThreadPoolExecutor(max_workers=1)
+        fut_fx = fx_executor.submit(_field_extraction_job)
+
+    # Same value as before when the switch is on; a little more reply room when the
+    # extraction rules are added to Phase 1.
+    phase1_max_tokens = compute_unified_max_tokens()
+    if not separate_fx:
+        phase1_max_tokens = min(
+            phase1_max_tokens + PHASE1_EXTRA_TOKENS,
+            config.gemini_max_output_tokens(),
+        )
+
     content_route = config.phase1_content_route_enabled()
     stream_early = vcr_config.phase1_stream_early_wave2_enabled()
     fut_phase1_early: Future | None = Future() if stream_early else None
@@ -213,6 +259,8 @@ def begin_generation_phase(
         )
         route_mode = "content_route"
         prompt = build_unified_phase1_content_route_prompt()
+        if not separate_fx:
+            prompt += build_field_extraction_phase1_section(with_note=llm_note)
         images = [
             {"mime_type": "image/jpeg", "data": asset_b64},
             {"mime_type": "image/jpeg", "data": barcode_b64},
@@ -259,7 +307,7 @@ def begin_generation_phase(
                     model,
                     prompt,
                     images=images,
-                    max_tokens=compute_unified_max_tokens(),
+                    max_tokens=phase1_max_tokens,
                     response_mime_type="application/json",
                     usage_label="unified_phase1",
                     on_stream_text=_on_stream if stream_early else None,
@@ -334,6 +382,8 @@ def begin_generation_phase(
                 "Image 1 is the asset upload slot. Image 2 is the barcode/tag upload slot. "
                 "Prefer Image 1 for asset analysis/condition and Image 2 for tag/barcode fields.\n"
             )
+        if not separate_fx:
+            prompt += build_field_extraction_phase1_section(with_note=llm_note)
         images = [
             {"mime_type": "image/jpeg", "data": routed_asset_b64},
             {"mime_type": "image/jpeg", "data": routed_tag_b64},
@@ -362,7 +412,7 @@ def begin_generation_phase(
                     model,
                     prompt,
                     images=images,
-                    max_tokens=compute_unified_max_tokens(),
+                    max_tokens=phase1_max_tokens,
                     response_mime_type="application/json",
                     usage_label="unified_phase1",
                 )
@@ -396,6 +446,92 @@ def begin_generation_phase(
         fut_phase1=fut_phase1,
         fut_phase1_early=fut_phase1_early,
         zxing_cancel=zxing_cancel,
+        separate_fx=separate_fx,
+        llm_note=llm_note,
+        fx_executor=fx_executor,
+        fut_fx=fut_fx,
+    )
+
+
+def apply_field_extraction(
+    *,
+    response: dict[str, Any],
+    ctx: GenerationContext,
+    phase1: dict[str, Any],
+    logger: StepLogger,
+    timings: Any,
+    name_failed: bool,
+    user_tag: str | None,
+) -> None:
+    """Fill suggested_serial_no / suggested_user_name / extraction_msg. Never raises.
+    On a failure the fields stay empty, msg says to check manually, and the rest of the
+    response is untouched.
+
+    name_failed: AssetName/Description was checked and is not Y. The photo may then show a
+    different asset than the declared one, so the serial is "N/A"; the employee name stays.
+    """
+    reply: dict[str, Any] = {}
+    call_ms = None
+    wait_ms = None
+    error = None
+    notes: list[str] = []
+    try:
+        if ctx.separate_fx:
+            if ctx.fut_fx is None:
+                return
+            t_wait = time.perf_counter()
+            reply, call_ms = ctx.fut_fx.result()  # option A: always wait for it
+            wait_ms = round((time.perf_counter() - t_wait) * 1000, 2)
+            timings["field_extraction"] = call_ms
+            timings["field_extraction_wait"] = wait_ms
+        else:
+            reply = phase1 or {}
+        failed = False
+        if reply.get("error"):
+            # Separate call failed after its retries.
+            error = reply.get("error")
+            reply = {}
+            failed = True
+        elif not ctx.separate_fx and not reply_has_extraction_keys(reply):
+            # Phase 1 mode: Gemini left out all the extraction keys.
+            error = "phase1 reply has none of the extraction keys"
+            failed = True
+        # Gemini's own Phase 1 tag reading + the user's TagNumber (not zxing, not the merged
+        # response field: zxing can read the maker's serial barcode as the "tag").
+        fields, notes = finalize_field_extraction(
+            reply,
+            [(phase1 or {}).get("detectedtagnumber"), user_tag],
+            serial_skipped=name_failed,
+            failed=failed,
+            use_llm_note=ctx.llm_note,
+        )
+        response.update(fields)
+    except Exception as exc:
+        error = str(exc)
+        fields, notes = finalize_field_extraction(
+            {}, [], serial_skipped=name_failed, failed=True
+        )
+        response.update(fields)
+
+    usage = get_request_usage()
+    logger.step(
+        "field_extraction",
+        latency_ms=call_ms,
+        wait_ms=wait_ms,
+        mode="separate" if ctx.separate_fx else "phase1",
+        tokens=usage.by_phase().get("field_extraction") if (usage and ctx.separate_fx) else None,
+        gemini_reply={
+            k: reply.get(k)
+            for k in ("serial_no", "serial_source", "user_names", "handwritten_names", "extraction_note")
+        },
+        llm_note=ctx.llm_note or None,
+        final={
+            "SuggestedSerialNo": response.get("suggested_serial_no"),
+            "SuggestedUserName": response.get("suggested_user_name"),
+            "msg": response.get("extraction_msg"),
+        },
+        notes=notes or None,
+        error=error,
     )
 
 

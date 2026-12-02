@@ -69,6 +69,27 @@ def gemini_explicit_cache_enabled() -> bool:
     return _bool("GEMINI_EXPLICIT_CACHE_ENABLED", "true")
 
 
+def separate_field_extraction_enabled() -> bool:
+    """Where SuggestedSerialNo / SuggestedUserName are read from the photos.
+
+    False (default): the rules are appended to the Phase 1 prompt (no extra call).
+    True: one small extra Gemini call with both photos, run in parallel with the main
+    work; the Phase 1 prompt is left exactly as before.
+    """
+    return _bool("SEPARATE_FIELD_EXTRACTION_ENABLED", "false")
+
+
+def llm_extraction_msg_enabled() -> bool:
+    """Who writes the "please verify" msg for the serial / employee name.
+
+    False (default): fixed sentences written by code; the prompt is unchanged.
+    True: Gemini also returns a short extraction_note (max 20 words) that is used as msg.
+    Code still decides whether a msg appears at all, and falls back to the fixed
+    sentences when the note is unusable. The "could not be read" failure msg stays fixed.
+    """
+    return _bool("LLM_EXTRACTION_MSG_ENABLED", "false")
+
+
 def phase1_stream_early_wave2_enabled() -> bool:
     """Stream Phase 1 JSON and trigger Wave-2 Cost + Catalogue as soon as identity keys arrive."""
     return _bool("PHASE1_STREAM_EARLY_WAVE2_ENABLED", "true")

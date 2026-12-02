@@ -37,6 +37,7 @@ from validation_catalogue.services.cost_check import (
     run_cost_llm_phase,
 )
 from validation_catalogue.services.generation import (
+    apply_field_extraction,
     apply_phase1_to_response,
     begin_generation_phase,
     fill_tag_secondary_from_phase1,
@@ -1066,6 +1067,17 @@ def run_overlapped_stages(
                 or None,
                 mode="overlapped",
             )
+
+        # Serial number + employee name: joined last, after every other stage has finished.
+        apply_field_extraction(
+            response=response,
+            ctx=ctx,
+            phase1=phase1,
+            logger=clog,
+            timings=tview,
+            name_failed=bool(run_name and not _name_match_passed(response)),
+            user_tag=user_tag,
+        )
 
         # Category policy needs Pinecone-joined names; ManualReview after policy.
         finalize_cost_after_catalogue(
