@@ -1,0 +1,82 @@
+{
+ "note": "POST /api/validation_catalogue, offline E2E body with no flags, captured on commit 666c30a (before input check flags existed): the public response (request_id, timings_ms, llm_usage removed) and the model calls.",
+ "calls": {
+  "label_list": [
+   "cost_check",
+   "name_match_phase2",
+   "pinecone_selection",
+   "unified_phase1"
+  ],
+  "llm_requests": 4,
+  "pinecone_queries": 1,
+  "embeddings": 1
+ },
+ "response": {
+  "UserAssetName": "Dell Latitude laptop",
+  "UserDescription": "Black laptop",
+  "UserTagNumber": "AT-0001",
+  "CustomerId": 7,
+  "CategoryId": 11,
+  "AssetClassId": 3,
+  "ImageAnalysis": "A black Dell laptop on a desk.",
+  "DetectedAsset": "Laptop",
+  "Description": "Dell Latitude laptop",
+  "AssetCondition": {
+   "grade": "Good",
+   "condition_score": 8,
+   "summary": "Clean, no visible damage.",
+   "damage_items": [],
+   "overall_score": 80,
+   "damage_count": 0,
+   "has_damage": false,
+   "condition_summary": "Clean, no visible damage."
+  },
+  "TagNumber": {
+   "decodedtagnumber": "AT-0001",
+   "detectedtagnumber": "AT-0001",
+   "tagnumbersource": "decoded",
+   "barcodereadability": "A",
+   "barcodeposition": "front"
+  },
+  "NameDescriptionMatch": "Y",
+  "NameDescriptionMatchPercent": 92,
+  "NameDescriptionReasoning": "The photo shows the declared Dell laptop.",
+  "DetectedTagNumberMatch": "Y",
+  "DetectedTagNumberMatchPercent": 100,
+  "MatchingRan": {
+   "name_description": true,
+   "tag": true,
+   "cost": true
+  },
+  "AssetClassName": "COMPUTERS",
+  "CategoryName": "IT EQUIPMENT",
+  "SubCategoryId": 111,
+  "SubCategoryName": "LAPTOP",
+  "MakeModelId": 5,
+  "MakeModel": "DELL",
+  "Model": "LATITUDE 5420",
+  "ModelId": 50,
+  "RecommendedMakeModel": "DELL",
+  "RecommendedModel": "LATITUDE 5420",
+  "PineconeMode": "identity_both_user",
+  "Cost": 85000,
+  "Currency": "INR",
+  "AcquisitionDate": "2022-01-18",
+  "AcquisitionDateValid": true,
+  "AcquisitionDateInvalidReason": null,
+  "ModelReleaseYear": 2021,
+  "ModelEndYear": 2023,
+  "CostCheck": "PASS",
+  "CostLowerBound": 60000,
+  "CostUpperBound": 100000,
+  "CostRange": "40000-150000",
+  "PredictedCost": 80000,
+  "ManualReview": false,
+  "ManualReviewReasons": [],
+  "SuggestedSerialNo": "5CD1234XYZ",
+  "SuggestedUserName": "Ravi Kumar",
+  "msg": null,
+  "llm_provider": "openai",
+  "error": null
+ }
+}

@@ -1,0 +1,32 @@
+# Environments & secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Per-request debug mirrors (contain PII) and logs
+debug/
+*.jsonl
+*.log
+
+# Build / deploy artifacts
+app.zip
+appsettings.json
+dist/
+build/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

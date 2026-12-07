@@ -1,0 +1,17 @@
+# Single environment for the gateway and both services (Azure App Service / Oryx installs this file).
+# Target runtime: Python 3.11 (every pin below has native cp311 wheels for manylinux x86_64 and win_amd64).
+# Keep in sync with services/*/requirements.txt — both services pin identical versions of shared libraries.
+# Note for a future upgrade: Pillow 10.4.0 has no wheels for Python 3.15 (first: Pillow 12.3.0).
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+python-dotenv==1.0.1
+google-genai==2.33.0
+openai==3.63.0  # LLM_PROVIDER=openai (embeddings stay on google-genai)
+Pillow==10.4.0
+httpx==0.28.1
+pinecone==5.4.2
+zxing-cpp==3.1.1
+pydantic==2.14.1
+# Only needed because asset_validator (validation-catalogue-recommend) tolerates/imports it.
+azure-functions==1.18.0

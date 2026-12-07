@@ -1,0 +1,113 @@
+{
+ "requests": [
+  {
+   "config": {
+    "http_options": {
+     "retry_options": {
+      "attempts": 1
+     },
+     "timeout": 10000
+    },
+    "max_output_tokens": 350,
+    "response_mime_type": "application/json",
+    "temperature": 0.0,
+    "thinking_config": {
+     "thinking_level": "MINIMAL"
+    }
+   },
+   "model": "gemini-test"
+  },
+  {
+   "config": {
+    "http_options": {
+     "retry_options": {
+      "attempts": 1
+     },
+     "timeout": 10000
+    },
+    "max_output_tokens": 1950,
+    "response_mime_type": "application/json",
+    "temperature": 0.0,
+    "thinking_config": {
+     "thinking_level": "MINIMAL"
+    }
+   },
+   "model": "gemini-test"
+  },
+  {
+   "config": {
+    "http_options": {
+     "retry_options": {
+      "attempts": 1
+     },
+     "timeout": 10000
+    },
+    "max_output_tokens": 500,
+    "response_mime_type": "application/json",
+    "temperature": 0.0,
+    "thinking_config": {
+     "thinking_level": "MINIMAL"
+    }
+   },
+   "model": "gemini-test"
+  },
+  {
+   "config": {
+    "http_options": {
+     "retry_options": {
+      "attempts": 1
+     },
+     "timeout": 10000
+    },
+    "max_output_tokens": 500,
+    "response_mime_type": "application/json",
+    "temperature": 0.0,
+    "thinking_config": {
+     "thinking_level": "MINIMAL"
+    }
+   },
+   "model": "gemini-test"
+  },
+  {
+   "config": {
+    "http_options": {
+     "retry_options": {
+      "attempts": 1
+     },
+     "timeout": 10000
+    },
+    "max_output_tokens": 500,
+    "response_mime_type": "application/json",
+    "temperature": 0.0,
+    "thinking_config": {
+     "thinking_level": "MINIMAL"
+    }
+   },
+   "model": "gemini-test"
+  },
+  {
+   "config": {
+    "http_options": {
+     "timeout": 6000
+    },
+    "output_dimensionality": 1536
+   },
+   "embed_model": "gemini-embedding-001"
+  }
+ ],
+ "results": {
+  "failing_call": {
+   "error": "503 UNAVAILABLE: The model is overloaded (high demand)"
+  },
+  "image_call": {
+   "ok": 1
+  },
+  "text_call": {
+   "ok": 1
+  }
+ },
+ "sleeps": [
+  2.0,
+  4.0
+ ]
+}
