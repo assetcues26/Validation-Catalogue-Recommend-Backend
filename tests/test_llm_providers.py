@@ -188,12 +188,22 @@ gc.time.sleep = lambda s: sleeps.append(round(float(s), 3))
 def run(key: str, code: str, env: dict[str, str] | None = None) -> dict:
     full_env = {k: os.environ[k] for k in _OS_KEYS if k in os.environ}
     full_env.update(PYTHONPATH=str(REPO_ROOT / "packages"), ASSET_AI_PROFILE=key, DEBUG_LOG_TO_FILE="false", **(env or {}))
-    proc = subprocess.run(
-        [sys.executable, "-c", FAKES + textwrap.dedent(code)],
-        cwd=BY_KEY[key].folder, env=full_env, capture_output=True, text=True, timeout=300,
-    )
-    assert proc.returncode == 0, proc.stderr[-4000:]
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", FAKES + textwrap.dedent(code)],
+            cwd=BY_KEY[key].folder, env=full_env, capture_output=True, text=True, timeout=300,
+        )
+    except subprocess.TimeoutExpired as exc:  # keep the evidence: a hang reads differently from a wrong value
+        tail = lambda b: (b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or ""))[-3000:]
+        nl = "\n"
+        pytest.fail(f"child process timed out after 300 s{nl}--- stderr ---{nl}{tail(exc.stderr)}{nl}--- stdout ---{nl}{tail(exc.stdout)}")
+    assert proc.returncode == 0, f"child exit code {proc.returncode}: {proc.stderr[-4000:]}"
+    lines = proc.stdout.strip().splitlines()
+    try:
+        return json.loads(lines[-1])
+    except (IndexError, json.JSONDecodeError):
+        pytest.fail("child printed no JSON result\n--- stdout ---\n" + proc.stdout[-2000:]
+                    + "\n--- stderr ---\n" + proc.stderr[-2000:])
 
 
 # --- shared package (additional-asset, and VCR's catalogue / generation code) ---

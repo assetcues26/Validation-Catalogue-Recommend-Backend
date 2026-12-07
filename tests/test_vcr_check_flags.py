@@ -35,6 +35,9 @@ OFFLINE_ENV = {
     "INCLUDE_COST_CHECK": "true",
     "BLANK_IMAGE_GATE_ENABLED": "false",
     "BLIND_VIEW_ENABLED": "false",
+    # Fakes answer at once; a long budget keeps the 10 s ZXing give-up from firing on a loaded machine
+    # (it would switch TagNumber to the Phase 1 reading and break the golden comparison).
+    "GEMINI_CALL_TIMEOUT_SEC": "120",
 }
 
 # --- the parser and the reference's request rules (no pipeline) ---
@@ -308,6 +311,13 @@ def test_a_check_turned_off_makes_none_of_its_calls_and_returns_nulls(combo, ski
     res = _e2e(f"""
         print(json.dumps(send({combo!r})))
     """)
+    try:
+        _check_combo(res, combo, skipped_labels, catalogue)
+    except AssertionError as exc:  # show the whole answer, not only the failed comparison
+        raise AssertionError(str(exc) + "\n--- response ---\n" + json.dumps(res, indent=1)[:6000]) from None
+
+
+def _check_combo(res: dict, combo: tuple, skipped_labels: set, catalogue: bool) -> None:
     assert res["status"] == 200, res
     on = dict(zip(FLAGS, combo))
     body = res["response"]
