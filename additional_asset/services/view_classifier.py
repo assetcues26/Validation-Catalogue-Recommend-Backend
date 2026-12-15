@@ -112,5 +112,10 @@ def pick_asset_and_tag_slots(views: dict[str, str]) -> tuple[str, str, bool]:
                 break
         tag_slot = tag_slot or "barcode"
 
+    if asset_slot == tag_slot:
+        # One photo must never fill both roles (e.g. both photos labelled tag_closeup):
+        # the other upload would be ignored. Keep the upload order instead.
+        asset_slot, tag_slot = "asset", "barcode"
+
     swapped = asset_slot != "asset" or tag_slot != "barcode"
     return asset_slot, tag_slot, swapped

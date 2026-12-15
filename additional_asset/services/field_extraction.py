@@ -136,7 +136,7 @@ def finalize_field_extraction(
     serial barcode as the "tag", which would wrongly drop a correct serial.
 
     serial_skipped (Validation-Catalogue only): the name check failed, so the photo may show a
-    different asset than the declared one. The serial becomes "N/A"; the employee name stays.
+    different asset than the declared one. The serial becomes null; the employee name stays.
 
     failed: the extraction could not run (the call failed after its retries, or Phase 1's reply
     has none of the extraction keys). The fields stay empty and msg says to check manually.
@@ -151,7 +151,7 @@ def finalize_field_extraction(
     if failed:
         return (
             {
-                "suggested_serial_no": "N/A" if serial_skipped else None,
+                "suggested_serial_no": None,
                 "suggested_user_name": None,
                 "extraction_msg": MSG_EXTRACTION_FAILED,
             },
@@ -179,8 +179,8 @@ def finalize_field_extraction(
     source = _clean_text(reply.get("serial_source"))
     source = source.lower() if source else None
     if serial_skipped:
-        notes.append("serial set to N/A: name check failed")
-        serial = "N/A"
+        notes.append("serial dropped: name check failed")
+        serial = None
         source = None  # no "read from a screen" warning for a skipped serial
 
     # --- Employee names: ID card / badge names first, then handwritten ones; each once ---

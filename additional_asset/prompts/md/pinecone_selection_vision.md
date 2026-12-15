@@ -18,6 +18,8 @@ LEVEL 1 — SUBCATEGORY (asset type)
 - YES → you MUST keep a fitting subcategory. Do NOT null subcategory because the exact model, size, or variant is unclear.
 - NO (every candidate is a different type, e.g. vision laptop vs only phones/chairs) → null ALL fields, recommendation_confidence 0.
 - Spelling variants of the same type count as the same type (LAPTOP / LAPTOPS, DESKTOP / DESKTOPS).
+- A broader subcategory that clearly includes the vision asset is the same TYPE (e.g. pickup truck, car, SUV, jeep or bus ↔ VEHICLE). The subcategory does not have to name the exact kind.
+- Decide Level 1 from the subcategory names only. Brands in makemodel never decide it: a fitting subcategory that has only other brands is still YES (makemodel then becomes null at Level 2).
 
 LEVEL 2 — MAKEMODEL (only among rows whose subcategory passed Level 1)
 Pick the most specific makemodel the vision identity supports, in this order:
@@ -44,6 +46,7 @@ EXAMPLES
 - Vision "HP Victus laptop"; candidates include LAPTOPS HP, LAPTOP hp → LAPTOPS (or LAPTOP) + HP / hp; model from that same row or null.
 - Vision "Lloyd split AC"; candidates only LG/Voltas/Carrier under AIR CONDITIONER → AIR CONDITIONER + makemodel null + model null.
 - Vision "split AC", no brand; candidates all branded → AIR CONDITIONER + makemodel null + model null (or NA row if present).
+- Vision "Isuzu pickup truck"; candidates include VEHICLE Mahindra Bolero, VEHICLE Mahindra Bolero Power+ → VEHICLE + makemodel null + model null (never all null).
 - Vision laptop; candidates only phones/chairs → all null.
 
 recommendation_confidence: how well the chosen subcategory (and makemodel / model if set) fits the vision identity — not the Pinecone score. Use 0 only when all fields are null.

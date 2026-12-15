@@ -468,7 +468,7 @@ def apply_field_extraction(
     response is untouched.
 
     name_failed: AssetName/Description was checked and is not Y. The photo may then show a
-    different asset than the declared one, so the serial is "N/A"; the employee name stays.
+    different asset than the declared one, so the serial is null; the employee name stays.
     """
     reply: dict[str, Any] = {}
     call_ms = None
@@ -573,7 +573,11 @@ def apply_phase1_to_response(
         if key in phase1 and response.get(key) is None:
             response[key] = phase1.get(key)
 
-    tag_fields = merge_tag_fields(phase1, decoded)
+    ignored_scans: list[dict[str, str]] = []
+    tag_fields = merge_tag_fields(phase1, decoded, ignored_scans)
+    if ignored_scans:
+        # IGNORE_MAKER_CODES=true: a scanned maker's code was not used as the tag number.
+        logger.step("tag_merge", tag=tag_fields, ignored_scans=ignored_scans)
     if saved_tag:
         # ZXing clear-match win stays; only fill gaps from merge/phase1.
         for key, value in tag_fields.items():

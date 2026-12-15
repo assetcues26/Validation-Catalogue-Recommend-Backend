@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from additional_asset.core import config
+
 _DATE_STAMP_RE = re.compile(
     r"^\d{1,2}[-/][A-Za-z]{3}[-/]\d{2,4}$|^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}$"
 )
@@ -48,17 +50,60 @@ def order_decoded_prefer_tag_like(decoded_codes: list[dict] | None) -> list[dict
     return sorted(list(decoded_codes or []), key=_rank)
 
 
+_MAKER_CODE_TYPES = frozenset({"serial", "printed_number"})
+
+
+def _code_key(value: Any) -> str:
+    return str(value or "").strip().upper()
+
+
+def _maker_code_types(llm_out: dict[str, Any]) -> dict[str, str]:
+    """Codes the photo call listed as a maker's serial or printed number, and never as the
+    asset tag. Key: the value in upper case. Value: the type the photo call gave it."""
+    codes = (llm_out or {}).get("detected_codes")
+    if not isinstance(codes, list):
+        return {}
+    maker: dict[str, str] = {}
+    asset_tags: set[str] = set()
+    for entry in codes:
+        if not isinstance(entry, dict):
+            continue
+        key = _code_key(entry.get("value"))
+        typ = str(entry.get("type") or "").strip().lower()
+        if not key:
+            continue
+        if typ == "asset_tag":
+            asset_tags.add(key)
+        elif typ in _MAKER_CODE_TYPES:
+            maker.setdefault(key, typ)
+    return {key: typ for key, typ in maker.items() if key not in asset_tags}
+
+
 def merge_tag_fields(
     llm_out: dict[str, Any],
     decoded_codes: list[dict] | None,
+    ignored_scans: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Prefer zxing when available; else LLM OCR."""
+    """Prefer zxing when available; else LLM OCR.
+
+    With IGNORE_MAKER_CODES=true, a decoded value that the photo call listed as a
+    maker's serial or printed number (and never as the asset tag) is not used as the tag: zxing
+    decodes every barcode in the photo, the maker's own included. When `ignored_scans` is given,
+    each such value is added to it, for the log. With the switch off (default) nothing is ignored.
+    """
+    maker_codes = _maker_code_types(llm_out) if config.ignore_maker_codes() else {}
     ordered = order_decoded_prefer_tag_like(decoded_codes)
     decoded_vals: list[str] = []
     for entry in ordered:
         val = str((entry or {}).get("text") or (entry or {}).get("value") or "").strip()
-        if _is_tag_like(val):
-            decoded_vals.append(val)
+        if not _is_tag_like(val):
+            continue
+        maker_type = maker_codes.get(_code_key(val))
+        if maker_type:
+            if ignored_scans is not None:
+                ignored_scans.append({"value": val, "gemini_type": maker_type})
+            continue
+        decoded_vals.append(val)
 
     decodedtagnumber = decoded_vals[0] if decoded_vals else None
 

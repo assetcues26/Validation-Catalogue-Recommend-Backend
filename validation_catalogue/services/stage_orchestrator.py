@@ -768,7 +768,12 @@ def run_overlapped_stages(
         elif phase1_done:
             from additional_asset.services.tag_merge import merge_tag_fields
 
-            response.update(merge_tag_fields(phase1, decoded))
+            ignored_scans: list[dict[str, str]] = []
+            tag_fields = merge_tag_fields(phase1, decoded, ignored_scans)
+            response.update(tag_fields)
+            if ignored_scans:
+                # IGNORE_MAKER_CODES=true: a scanned maker's code was not used as the tag number.
+                clog.step("tag_merge", tag=tag_fields, ignored_scans=ignored_scans)
 
     try:
         while True:

@@ -180,8 +180,9 @@ def candidate_for_pick(candidates: list[dict], selection: dict) -> dict | None:
     """Resolve the LLM pick to a candidate row.
 
     - Subcategory + concrete makemodel (+ optional model) → exact row only
-      (no wrong-brand fallback). When recommendedmodel is set, prefer the row
-      that also matches model; otherwise keep first sub+makemodel match.
+      (no wrong-brand fallback). A row's model is kept only when recommendedmodel
+      names it exactly. Otherwise the first sub+makemodel row is returned with
+      model / modelid cleared, so a model nobody chose is never shown.
     - Subcategory + blank/null makemodel → first row with that subcategory (ids for
       subcategory only; caller must clear makemodel / model fields).
     """
@@ -213,7 +214,9 @@ def candidate_for_pick(candidates: list[dict], selection: dict) -> dict | None:
                 and _norm_pinecone_value(candidate.get("makemodel") or candidate.get("makemodelname"))
                 == makemodel
             ):
-                return candidate
+                # The pick named no model, or one that is on no row of this make:
+                # keep the make, but never copy this row's model.
+                return {**candidate, "model": None, "modelid": None}
         # Do NOT fall back to another brand's row when makemodel was specified.
         return None
 
